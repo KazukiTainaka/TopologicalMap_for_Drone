@@ -17,9 +17,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cerrno>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <queue>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -37,6 +41,7 @@ constexpr double kAltitudeSwaySpeed = 0.1;  // linear.zへ加える上下速度[
 constexpr bool kKinematicModelCompare = false;  // 指令値と実運動の比較による停滞復旧を有効化するか
 constexpr bool kGoHomeWhenStopped = true;  // 全ゼロ指令継続時にglobal原点へ帰還するか
 constexpr double kGoHomeStoppedDurationSec = 10.0;  // 帰還を開始する全ゼロ継続時間[s]
+constexpr bool kLogDecision = true;  // 意思決定をgng_logへ保存するか
 }
 
 class GngAStarController {
@@ -59,6 +64,13 @@ public:
       velocity_control_mode_="rotate_and_go";
     }
     node_started_at_=ros::Time::now();
+    logDecision(std::string("startup: path_mode=")+meso_path_planning_mode_+
+        ", velocity_mode="+velocity_control_mode_+
+        ", altitude_sway="+(controller_mode_config::kAltitudeSway?"true":"false")+
+        ", kinematic_model_compare="+
+        (controller_mode_config::kKinematicModelCompare?"true":"false")+
+        ", go_home_when_stopped="+
+        (controller_mode_config::kGoHomeWhenStopped?"true":"false"));
 
     map_state_sub_ = nh_.subscribe("/gng_mapper/hierarchical_map_state", 1,
         &GngAStarController::mapStateCallback, this);
@@ -104,6 +116,17 @@ public:
   }
 
 private:
+  void logDecision(const std::string& message) const {
+    if(!controller_mode_config::kLogDecision) return;
+    const std::string directory="/home/kazuki/kalibr_ws/gng_log";
+    if(::mkdir(directory.c_str(),0755)!=0 && errno!=EEXIST) return;
+    std::ofstream output(decision_log_file_.c_str(),std::ios::app);
+    if(!output) return;
+    output << std::fixed << std::setprecision(6)
+           << ros::Time::now().toSec()
+           << " [gng_astar_controller] " << message << '\n';
+  }
+
   struct QueueEntry {
     double estimate;  // A*の推定総コスト
     int64_t id;  // 対象ノードID
@@ -156,6 +179,9 @@ private:
   int kinematic_underperformance_count_=0;  // 25%以下が連続した秒数
   bool kinematic_recovery_active_=false;  // 停滞検出後のその場旋回中か
   ros::Time zero_command_started_at_;  // 全成分ゼロ指令が始まった時刻
+  std::string decision_log_file_ =
+      "/home/kazuki/kalibr_ws/gng_log/gng_astar_controller_decisions.txt";  // 意思決定ログ
+  std::string last_zero_decision_reason_;  // 連続する同一ゼロ指令理由の重複防止
   bool go_home_active_=false;  // global原点への帰還中か
   bool go_home_completed_=false;  // global原点への帰還を完了したか
   struct ApproachProgress {
@@ -179,6 +205,7 @@ private:
   bool intermediate_goal_yaw_completed_ = false;  // 最終位置で画角内ノード最少方向を経由済みか
   int64_t local_step_planning_start_id_ = -1;  // 現在のlocal_step経路を計画した最近傍メソ層ノードID
   int64_t last_notified_meso_goal_id_ = -1;  // 最後に到達通知したメソ層ID
+  int64_t unavailable_goal_notification_id_ = -1;  // 消失通知済みのメソ層目標ID
   std::size_t waypoint_ = 0;  // 現在追従中の平滑化ウェイポイント番号
   enum class RotateAndGoPhase {
     ROTATE_TO_TARGET, GO_TO_TARGET, ROTATE_TO_NEXT,
@@ -213,7 +240,6 @@ private:
   double meso_min_forward_heading_scale_=0.15;  // 大yaw誤差時の最低前進倍率
   double yaw_command_deadband_ = 0.1;  // yaw指令の不感帯[rad]
   std::string velocity_control_mode_ = controller_mode_config::kVelocityControlMode;  // 速度制御モード
-  double rotate_and_go_edge_deviation_tolerance_ = 1.0;  // 前進継続を許す追従エッジからの距離[m]
   double rotate_and_go_forward_speed_ = 0.3;  // rotate_and_go固定前進速度[m/s]
   double rotate_and_go_vertical_speed_ = 0.3;  // rotate_and_go固定昇降速度[m/s]
   double rotate_and_go_yaw_rate_ = 0.1;  // rotate_and_go固定旋回速度[rad/s]
@@ -230,7 +256,7 @@ private:
   double rotate_and_go_medium_yaw_rate_error_ = 0.174532925199;  // 中旋回境界10度[rad]
   double rotate_and_go_yaw_stop_error_ = 0.3490658503988659;  // 旋回停止・最終yaw許容20度[rad]
   double rotate_and_go_blend_start_yaw_ = 0.523598775598;  // BLEND開始境界30度[rad]
-  double rotate_and_go_rotate_return_yaw_ = 0.610865238198;  // ROTATE復帰境界35度[rad]
+  double rotate_and_go_rotate_return_yaw_ = 0.523598775598;  // ROTATE復帰境界30度[rad]
   double path_interpolation_resolution_ = 0.10;  // 経路補間間隔[m]
   int path_smoothing_iterations_ = 2;  // 経路平滑化反復回数
   double path_smoothing_weight_ = 0.25;  // 経路平滑化重み
@@ -394,6 +420,19 @@ private:
   void microCallback(const gng_mapper::TopologicalGraph::ConstPtr& msg){
     micro_graph_=*msg;
   }
+  void notifyUnavailableMesoGoal(int64_t goal_id){
+    if(goal_id<0 || unavailable_goal_notification_id_==goal_id) return;
+    std_msgs::Int64 notification;
+    notification.data=goal_id;
+    meso_goal_reached_pub_.publish(notification);
+    unavailable_goal_notification_id_=goal_id;
+    ROS_WARN_STREAM("target meso node " << goal_id
+        << " is absent from the synchronized meso graph; publishing the "
+           "existing reached_meso_goal notification to request a replacement");
+    logDecision("goal rejected: meso_id="+std::to_string(goal_id)+
+        "; reason=target absent from synchronized meso graph; "
+        "published reached_meso_goal as replacement request");
+  }
   void mapStateCallback(
       const gng_mapper::HierarchicalMapState::ConstPtr& msg){
     const ros::Time received_at=ros::Time::now();
@@ -403,6 +442,7 @@ private:
     latest_map_state_revision_=msg->revision;
 
     if(!msg->has_exploration_goal){
+      if(have_goal_) logDecision("goal cleared: synchronized state has no goal");
       have_goal_=false;
       goal_received_at_=received_at;
       return;
@@ -418,10 +458,20 @@ private:
     if(changed){
       path_planning_wait_started_at_=ros::Time();
       intermediate_goal_yaw_completed_=false;
+      unavailable_goal_notification_id_=-1;
+      logDecision("goal updated: meso_id="+
+          std::to_string(synchronized_goal.meso_node_id));
     }
     goal_=synchronized_goal;
     have_goal_=true;
     goal_received_at_=received_at;
+
+    const bool goal_exists=std::any_of(
+        meso_graph_.nodes.begin(),meso_graph_.nodes.end(),
+        [&](const gng_mapper::GraphNode& node){
+          return node.id==goal_.meso_node_id;
+        });
+    if(!goal_exists) notifyUnavailableMesoGoal(goal_.meso_node_id);
   }
   void odomCallback(const nav_msgs::Odometry::ConstPtr& msg){
     (void)msg;
@@ -434,6 +484,8 @@ private:
       state_started_at_=ros::Time::now();
       ROS_WARN("odomimu reception recovered; waiting for a fresh camera pose "
                "and resuming path planning");
+      logDecision("mode transition: ODOMETRY_TIMEOUT -> WAITING_FOR_PLAN; "
+                  "reason=odomimu reception recovered");
     }
     have_odom_=true;
     odom_received_at_=ros::Time::now();
@@ -456,15 +508,18 @@ private:
       connectivity_recovery_direction_.z=msg->vector.z/norm;
       if(!connectivity_recovery_active_){
         connectivity_recovery_started_at_=ros::Time::now();
-        stopAndClearPath();
+        stopAndClearPath("entering connectivity recovery");
         navigation_state_=NavigationState::WAITING_FOR_PLAN;
         travelling_to_meso_goal_=false;
+        logDecision("mode transition: connectivity_recovery started");
       }
     }else if(connectivity_recovery_active_){
       connectivity_recovery_direction_=geometry_msgs::Vector3();
       connectivity_recovery_started_at_=ros::Time();
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
       path_planning_wait_started_at_=ros::Time();
+      logDecision("mode transition: connectivity_recovery completed; "
+                  "waiting for a new plan");
     }
     connectivity_recovery_active_=active;
   }
@@ -534,11 +589,16 @@ private:
         std::abs(output.angular.y)>=1.0e-9 ||
         std::abs(output.angular.z)>=1.0e-9;
     if(!translation_zero || !rotation_nonzero){
+      if(!in_place_rotation_started_at_.isZero())
+        logDecision("in-place rotation loop ended");
       in_place_rotation_started_at_=ros::Time();
       return output;
     }
-    if(in_place_rotation_started_at_.isZero())
+    if(in_place_rotation_started_at_.isZero()){
       in_place_rotation_started_at_=now;
+      logDecision("in-place rotation loop started: 2 s rotation / 3 s stop; "
+          "angular_z="+std::to_string(output.angular.z));
+    }
     const double rotate_duration=
         std::max(0.0,intermittent_rotation_on_duration_);
     const double stop_duration=
@@ -814,8 +874,10 @@ private:
       go_home_active_=true;
       intermediate_goal_yaw_completed_=true;
       zero_command_started_at_=ros::Time();
-      stopAndClearPath();
+      stopAndClearPath("go_home_when_stopped activation");
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
+      logDecision("mode transition: go_home_when_stopped started; "
+          "reason=/cmd_vel remained all-zero for 10 seconds; target=[0,0,0]");
       ROS_WARN_STREAM("/cmd_vel remained zero for "
           << controller_mode_config::kGoHomeStoppedDurationSec
           << " seconds; overriding the exploration target with global "
@@ -831,6 +893,14 @@ private:
   }
 
   void publishCommand(const geometry_msgs::Twist& command,bool immediate=false){
+    const bool requested_nonzero=
+        std::abs(command.linear.x)>1e-9 ||
+        std::abs(command.linear.y)>1e-9 ||
+        std::abs(command.linear.z)>1e-9 ||
+        std::abs(command.angular.x)>1e-9 ||
+        std::abs(command.angular.y)>1e-9 ||
+        std::abs(command.angular.z)>1e-9;
+    if(requested_nonzero) last_zero_decision_reason_.clear();
     latest_command_=applyIntermittentInPlaceRotation(
         command,ros::Time::now());
     if(immediate && std::abs(command.linear.x)<1e-9){
@@ -843,10 +913,15 @@ private:
   void publishStoredCommand(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
     if(!startupActive(now) && odometryTimedOut(now)){
+      recordZeroDecision("odomimu timeout while publishing stored command");
       latest_command_=geometry_msgs::Twist();
     }else if(!startupActive(now) && !connectivity_recovery_active_ &&
              !kinematic_recovery_active_){
-      if(!inputsFresh(now)) latest_command_=geometry_msgs::Twist();
+      if(!inputsFresh(now)){
+        recordZeroDecision(
+            "required mapper/controller input is unavailable");
+        latest_command_=geometry_msgs::Twist();
+      }
     }
     publishActualCommand(latest_command_);
   }
@@ -908,7 +983,15 @@ private:
     meso_path_ids_pub_.publish(message);
   }
 
-  void stopAndClearPath(){
+  void recordZeroDecision(const std::string& reason){
+    if(last_zero_decision_reason_!=reason){
+      logDecision("publish all-zero /cmd_vel: reason="+reason);
+      last_zero_decision_reason_=reason;
+    }
+  }
+
+  void stopAndClearPath(const std::string& reason="unspecified"){
+    recordZeroDecision(reason);
     preserveCurrentPathAsPrevious();
     path_.clear();
     smoothed_path_.clear();
@@ -957,7 +1040,7 @@ private:
   void enterOdometryTimeout(){
     if(!odometry_timed_out_){
       odometry_timed_out_=true;
-      stopAndClearPath();
+      stopAndClearPath("odomimu timeout");
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
       travelling_to_meso_goal_=false;
       ROS_ERROR_STREAM("odomimu has been unavailable for "
@@ -1203,6 +1286,8 @@ private:
       }
       if(subgoal==nullptr){
         enterLocalStepSearchRotation();
+        logDecision("go_home decision: no forward subgoal closer to origin; "
+                    "continue search rotation");
         ROS_WARN_THROTTLE(2.0,
             "go_home_when_stopped: no forward local-step meso subgoal; "
             "continuing search rotation");
@@ -1249,6 +1334,9 @@ private:
     else
       ROS_WARN_STREAM("go_home_when_stopped: planned local meso subgoal "
           << target.id << " toward global origin");
+    logDecision(direct_home
+        ?"go_home path selected: final local step to origin"
+        :"go_home subgoal selected: meso_id="+std::to_string(target.id));
     return true;
   }
 
@@ -1444,28 +1532,10 @@ private:
     smoothed_path_.back().orientation=path_.back().pose.orientation;
   }
 
-  static double pointToSegmentDistance(
-      const geometry_msgs::Point& point,
-      const geometry_msgs::Point& start,
-      const geometry_msgs::Point& end){
-    const double vx=end.x-start.x;
-    const double vy=end.y-start.y;
-    const double vz=end.z-start.z;
-    const double squared=vx*vx+vy*vy+vz*vz;
-    const double projection=squared>1.0e-12
-        ?std::max(0.0,std::min(1.0,
-            ((point.x-start.x)*vx+(point.y-start.y)*vy+
-             (point.z-start.z)*vz)/squared))
-        :0.0;
-    geometry_msgs::Point closest;
-    closest.x=start.x+projection*vx;
-    closest.y=start.y+projection*vy;
-    closest.z=start.z+projection*vz;
-    return distance3D(point,closest);
-  }
-
   void enterLocalStepSearchRotation(){
     if(!local_step_search_rotation_){
+      logDecision("mode transition: local_step_search_rotation started; "
+                  "reason=no valid local-step subgoal");
       preserveCurrentPathAsPrevious();
       path_.clear();
       smoothed_path_.clear();
@@ -1541,6 +1611,8 @@ private:
       publishMesoPathIds();
       publishPathMarker();
       publishReferencePathMarker(true);
+      logDecision("path selected: local_step direct A* to final meso_id="+
+          std::to_string(mission_meso_goal_id_));
       return true;
     }
 
@@ -1613,6 +1685,9 @@ private:
     publishMesoPathIds();
     publishPathMarker();
     publishReferencePathMarker(true);
+    logDecision("subgoal selected: local_step meso_id="+
+        std::to_string(target.id)+", final_goal_id="+
+        std::to_string(mission_meso_goal_id_));
     return true;
   }
 
@@ -1630,7 +1705,9 @@ private:
       target_micro_index_=0;
     }
     if(!meso_nodes.count(mission_meso_goal_id_)){
-      stopAndClearPath(); return false;
+      notifyUnavailableMesoGoal(mission_meso_goal_id_);
+      stopAndClearPath("target meso node absent from synchronized graph");
+      return false;
     }
     // The meso graph stores positions only. Apply the target attitude carried
     // by ExplorationGoal to the final graph node used by the tracker.
@@ -1667,7 +1744,10 @@ private:
         if(reference.valid) reference_path_=reference.points;
       }
       const int64_t current_meso=nearest(meso_nodes,planning_position);
-      if(current_meso<0){ stopAndClearPath(); return false; }
+      if(current_meso<0){
+        stopAndClearPath("current-nearest meso node not found");
+        return false;
+      }
       std::vector<int64_t> meso_path;
       if(use_gentle_curve){
         meso_path=findGentleTurnMesoPath(
@@ -1690,7 +1770,8 @@ private:
             current_meso,mission_meso_goal_id_,meso_nodes,meso_adjacency);
       }
       if(meso_path.empty()){
-        stopAndClearPath(); return false;
+        stopAndClearPath("meso path planning failed");
+        return false;
       }
       target_micro_sequence_=orderedTargetMicroNodes(
           all_micro_nodes,mission_meso_goal_id_,
@@ -1792,7 +1873,7 @@ private:
     if(connectivity_recovery_active_ || kinematic_recovery_active_) return;
     if(!inputsFresh(now)){
       path_planning_wait_started_at_=ros::Time();
-      stopAndClearPath();
+      stopAndClearPath("required mapper/controller input is unavailable");
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
       return;
     }
@@ -1837,7 +1918,7 @@ private:
       }
       if(navigation_time_limit_>0.0&&
           (now-state_started_at_).toSec()>=navigation_time_limit_){
-        stopAndClearPath();
+        stopAndClearPath("navigation time limit exceeded");
         navigation_state_=NavigationState::REPLAN_STOP;
         state_started_at_=now;
       }
@@ -1905,6 +1986,9 @@ private:
       reached.data=mission_meso_goal_id_;
       meso_goal_reached_pub_.publish(reached);
       last_notified_meso_goal_id_=mission_meso_goal_id_;
+      logDecision("goal reached: meso_id="+
+          std::to_string(mission_meso_goal_id_)+
+          "; published reached_meso_goal and zero command");
     }
     command=geometry_msgs::Twist();
     preserveCurrentPathAsPrevious();
@@ -1925,10 +2009,13 @@ private:
       zero_command_started_at_=ros::Time();
       ROS_WARN("go_home_when_stopped: global origin reached; holding zero "
                "velocity command");
+      logDecision("go_home completed: global origin reached; hold zero command");
     }
   }
 
   void finishLocalStep(geometry_msgs::Twist& command){
+    logDecision("subgoal reached: clear local path, publish zero command, "
+                "and wait for the next local_step plan");
     command=geometry_msgs::Twist();
     preserveCurrentPathAsPrevious();
     path_.clear();
@@ -2030,11 +2117,6 @@ private:
             :RotateAndGoPhase::ROTATE_TO_NEXT;
         resetPid();
       }else{
-        const geometry_msgs::Point& edge_start=target_index>0
-            ?path_[target_index-1].pose.position
-            :smoothed_path_.front().position;
-        const double edge_deviation=pointToSegmentDistance(
-            current,edge_start,target.position);
         const double dx=target.position.x-current.x;
         const double dy=target.position.y-current.y;
         const double planar_distance=std::hypot(dx,dy);
@@ -2042,12 +2124,9 @@ private:
             ?std::atan2(dy,dx):current_yaw;
         const double yaw_error=normalizeAngle(desired_yaw-current_yaw);
 
-        // Hysteresis: enter blended translation below 30 degrees, but return
-        // to pure rotation only above 35 degrees (or after leaving the edge
-        // corridor). This prevents rapid phase switching near a boundary.
-        if(edge_deviation>
-               std::max(0.0,rotate_and_go_edge_deviation_tolerance_) ||
-           std::abs(yaw_error)>
+        // Return to pure rotation when the waypoint direction leaves the
+        // forward 30-degree range. Path-line deviation is not used here.
+        if(std::abs(yaw_error)>
                std::max(0.0,rotate_and_go_rotate_return_yaw_)){
           rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
           resetPid();
@@ -2237,6 +2316,7 @@ private:
     }
     if(!inputsFresh(now)){
       waiting_rotation_started_at_=ros::Time();
+      recordZeroDecision("required mapper/controller input is unavailable");
       publishCommand(geometry_msgs::Twist(),true);return;
     }
     const geometry_msgs::Point current=camera_pose_.pose.position;

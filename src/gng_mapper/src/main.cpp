@@ -147,6 +147,11 @@ public:
             updateMacroLayer();
             publishHierarchicalGraphs(latest_graph_stamp_);
         }
+        logDecision(std::string("startup: log_decision=true, save_map=")+
+            (save_map_?"true":"false")+
+            ", graph_publish_rate="+std::to_string(graph_publish_rate_)+
+            " Hz, marker_publish_rate="+
+            std::to_string(marker_publish_rate_)+" Hz");
 
     }
 
@@ -161,6 +166,17 @@ public:
     }
 
 private:
+
+    void logDecision(const std::string& message) const {
+        if(!log_decision_) return;
+        const std::string directory="/home/kazuki/kalibr_ws/gng_log";
+        if(!ensureDirectoryExists(directory)) return;
+        std::ofstream output(decision_log_file_.c_str(),std::ios::app);
+        if(!output) return;
+        output << std::fixed << std::setprecision(6)
+               << ros::Time::now().toSec()
+               << " [gng_mapper] " << message << '\n';
+    }
 
     ros::Subscriber odom_sub_;  // Open-VINSのIMU odometry購読
     ros::Subscriber points_slam_sub_;  // Open-VINS SLAM三次元特徴点の購読
@@ -260,6 +276,9 @@ private:
         "/home/kazuki/kalibr_ws/graph_archive/gng_topological_map_state.txt";  // 地図保存先
         // "/home/dev/Indoor_drone_slam/ubuntu/slam/third_party/tainaka_gng/gng_mapper/gng_topological_map_state.txt";  // 渡邉先生の環境でのパス
     bool save_map_ = false;  // 保存地図の読込・終了時保存・探索完了時保存モード
+    bool log_decision_ = true;  // 意思決定をgng_logへ保存するモード
+    std::string decision_log_file_ =
+        "/home/kazuki/kalibr_ws/gng_log/gng_mapper_decisions.txt";  // 意思決定ログ保存先
     bool map_loaded_ = false;  // 保存地図を正常に復元済みか
     bool completion_map_saved_ = false;  // 現在の完了状態を保存済みか
     bool shutdown_map_save_attempted_ = false;  // 終了時保存を実行済みか
@@ -327,12 +346,16 @@ private:
     ros::Time selected_meso_goal_since_;  // 現在目標を選択した時刻
     int64_t reached_meso_goal_id_ = -1;  // Controllerから通知された到達目標ID
     bool meso_goal_reached_pending_ = false;  // 目標更新待ちの到達通知があるか
+    bool connectivity_recovery_logged_active_ = false;  // 低連結復旧モードのログ済み状態
     uint64_t hierarchical_map_state_revision_ = 0;  // 同期状態の単調増加更新番号
     std::vector<int64_t> planned_meso_path_ids_;  // Controllerが採用中のメソ層経路ID列
 
     void reachedMesoGoalCallback(const std_msgs::Int64::ConstPtr& msg){
         reached_meso_goal_id_ = msg->data;
         meso_goal_reached_pending_ = true;
+        logDecision("goal arrival notification received: meso_id="+
+            std::to_string(msg->data)+
+            "; select a replacement goal at the next graph update");
     }
 
     std::size_t activeMesoNodeCount() const {
@@ -365,6 +388,9 @@ private:
         // converted into a false vehicle-arrival event.
         ROS_WARN_STREAM("controller requested replacement of meso goal "
             << msg->data << ", but the mapper keeps it until arrival");
+        logDecision("goal replacement request ignored: meso_id="+
+            std::to_string(msg->data)+
+            "; policy keeps the target until actual arrival");
     }
 
     void plannedMesoPathCallback(
@@ -1545,6 +1571,8 @@ private:
         if(odometry_timed_out_){
             odometry_timed_out_ = false;
             ROS_WARN("odomimu reception recovered; resuming mapper updates");
+            logDecision("mode transition: odomimu recovered; resume pose, "
+                "keyframe, graph update, and goal selection");
         }
 
         current_camera_pos_ <<
@@ -1621,6 +1649,9 @@ private:
             ROS_WARN_STREAM("odomimu has been unavailable for "
                 << odometry_timeout_ << " seconds; pausing keyframes and graph "
                 << "updates and fixing camera pose at origin");
+            logDecision("mode transition: odomimu timeout after "+
+                std::to_string(odometry_timeout_)+
+                " s; pause keyframes and graph updates, publish origin pose");
         }
 
         geometry_msgs::PoseStamped origin;
@@ -2104,6 +2135,14 @@ private:
             !meso.nodes.empty() && latest_free_space_ray_valid_ &&
             reachable_ratio<
                 std::max(0.0,connectivity_recovery_min_reachable_ratio_);
+        if(connectivity_recovery_active!=connectivity_recovery_logged_active_){
+            logDecision(std::string("mode transition: connectivity_recovery ")+
+                (connectivity_recovery_active?"started":"completed")+
+                "; reachable_meso_ratio="+
+                std::to_string(reachable_ratio)+", threshold="+
+                std::to_string(connectivity_recovery_min_reachable_ratio_));
+            connectivity_recovery_logged_active_=connectivity_recovery_active;
+        }
         geometry_msgs::Vector3Stamped recovery_direction;
         recovery_direction.header=meso.header;
         if(connectivity_recovery_active){
@@ -2358,6 +2397,10 @@ private:
         };
         const gng_mapper::GraphNode* selected=nullptr;
         if(!goal_selection_enabled){
+            if(selected_meso_goal_id_>=0)
+                logDecision("goal cleared: goal selection disabled during "
+                    "startup delay or odometry pause; previous meso_id="+
+                    std::to_string(selected_meso_goal_id_));
             selected_meso_goal_id_=-1;
             selected_macro_goal_id_=-1;
             selected_meso_goal_yaw_=0.0f;
@@ -2377,6 +2420,9 @@ private:
               meso_goal_reached_pending_ &&
               reached_meso_goal_id_==selected_meso_goal_id_;
           if(selected==nullptr || reached){
+            const int64_t previous_goal_id=selected_meso_goal_id_;
+            const bool previous_goal_disappeared=
+                previous_goal_id>=0 && selected==nullptr;
             const int64_t excluded_id=reached
                 ?selected_meso_goal_id_:-1;
             const GoalCandidate candidate=select_goal(excluded_id);
@@ -2389,12 +2435,26 @@ private:
               selected_meso_goal_has_intermediate_yaw_=
                   candidate.has_intermediate_yaw;
               selected=candidate.node;
+              logDecision("goal selected: meso_id="+
+                  std::to_string(selected_meso_goal_id_)+", macro_id="+
+                  std::to_string(selected_macro_goal_id_)+", target_yaw="+
+                  std::to_string(selected_meso_goal_yaw_)+
+                  (selected_meso_goal_has_intermediate_yaw_
+                    ?", intermediate_yaw="+
+                        std::to_string(selected_meso_goal_intermediate_yaw_)
+                    :", intermediate_yaw=none")+
+                  "; reason="+(reached?"previous goal reached":
+                    (previous_goal_disappeared?"previous goal disappeared":
+                     "initial goal selection")));
             }else if(selected==nullptr){
               selected_meso_goal_id_=-1;
               selected_macro_goal_id_=-1;
               selected_meso_goal_yaw_=0.0f;
               selected_meso_goal_intermediate_yaw_=0.0f;
               selected_meso_goal_has_intermediate_yaw_=false;
+              if(previous_goal_id>=0 || reached)
+                  logDecision("goal unavailable: no reachable meso candidate "
+                      "could be selected after goal update");
             }
             selected_meso_goal_since_=now;
             reached_meso_goal_id_=-1;
