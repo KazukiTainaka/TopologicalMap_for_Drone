@@ -333,6 +333,8 @@ private:
     int64_t selected_meso_goal_id_ = -1;  // 現在選択中のメソ層目標ID
     int64_t selected_macro_goal_id_ = -1;  // 現在継続探索中のマクロ層ID
     float selected_meso_goal_yaw_ = 0.0f;  // 現在目標の撮影yaw[rad]
+    float selected_meso_goal_intermediate_yaw_ = 0.0f;  // 位置到達後に経由する未充足方向yaw[rad]
+    bool selected_meso_goal_has_intermediate_yaw_ = false;  // 中間yawを配信するか
     ros::Time selected_meso_goal_since_;  // 現在目標を選択した時刻
     int64_t reached_meso_goal_id_ = -1;  // Controllerから通知された到達目標ID
     bool meso_goal_reached_pending_ = false;  // 目標更新待ちの到達通知があるか
@@ -1128,6 +1130,8 @@ private:
         selected_meso_goal_id_=-1;
         selected_macro_goal_id_=-1;
         selected_meso_goal_yaw_=0.0f;
+        selected_meso_goal_intermediate_yaw_=0.0f;
+        selected_meso_goal_has_intermediate_yaw_=false;
         reached_meso_goal_id_=-1;
         meso_goal_reached_pending_=false;
         planned_meso_path_ids_.clear();
@@ -2145,6 +2149,8 @@ private:
         struct GoalCandidate {
             const gng_mapper::GraphNode* node=nullptr;
             float yaw=0.0f;
+            float intermediate_yaw=0.0f;
+            bool has_intermediate_yaw=false;
             int64_t macro_id=-1;
         };
         const auto normalize_yaw=[](float yaw){
@@ -2285,10 +2291,11 @@ private:
                 }
                 if(candidate.node==nullptr) candidate.node=fallback;
                 if(candidate.node!=nullptr){
-                    // The macro observation counts decide the target area and
-                    // are also used above to choose its meso position. Once
-                    // that position is fixed, choose the shooting attitude
-                    // from the direction containing the fewest meso nodes.
+                    // Keep the final shooting attitude in the least-observed
+                    // keyframe bin selected above. Separately calculate the
+                    // direction containing the fewest meso nodes; the
+                    // controller uses it as an intermediate yaw after reaching
+                    // the final position and before assuming the shooting yaw.
                     // Each of the six directions uses its 60-degree sector
                     // (horizontal +/-30 degrees), with no distance limit.
                     const float macro_preferred_yaw=candidate.yaw;
@@ -2325,7 +2332,8 @@ private:
                             least_tie_error=tie_error;
                         }
                     }
-                    candidate.yaw=least_yaw;
+                    candidate.intermediate_yaw=least_yaw;
+                    candidate.has_intermediate_yaw=true;
                 }
                 return candidate;
             };
@@ -2380,6 +2388,8 @@ private:
             selected_meso_goal_id_=-1;
             selected_macro_goal_id_=-1;
             selected_meso_goal_yaw_=0.0f;
+            selected_meso_goal_intermediate_yaw_=0.0f;
+            selected_meso_goal_has_intermediate_yaw_=false;
             selected_meso_goal_since_=now;
             reached_meso_goal_id_=-1;
             meso_goal_reached_pending_=false;
@@ -2401,11 +2411,17 @@ private:
               selected_meso_goal_id_=candidate.node->id;
               selected_macro_goal_id_=candidate.macro_id;
               selected_meso_goal_yaw_=candidate.yaw;
+              selected_meso_goal_intermediate_yaw_=
+                  candidate.intermediate_yaw;
+              selected_meso_goal_has_intermediate_yaw_=
+                  candidate.has_intermediate_yaw;
               selected=candidate.node;
             }else if(selected==nullptr){
               selected_meso_goal_id_=-1;
               selected_macro_goal_id_=-1;
               selected_meso_goal_yaw_=0.0f;
+              selected_meso_goal_intermediate_yaw_=0.0f;
+              selected_meso_goal_has_intermediate_yaw_=false;
             }
             selected_meso_goal_since_=now;
             reached_meso_goal_id_=-1;
@@ -2452,6 +2468,8 @@ private:
             goal.pose.orientation.x=0.0; goal.pose.orientation.y=0.0;
             goal.pose.orientation.z=std::sin(0.5f*selected_meso_goal_yaw_);
             goal.pose.orientation.w=std::cos(0.5f*selected_meso_goal_yaw_);
+            goal.has_intermediate_yaw=selected_meso_goal_has_intermediate_yaw_;
+            goal.intermediate_yaw=selected_meso_goal_intermediate_yaw_;
             exploration_goal_pub_.publish(goal); }
         graph_cache_valid_=true;
         ROS_INFO_STREAM_THROTTLE(

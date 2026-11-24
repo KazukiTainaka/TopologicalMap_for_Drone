@@ -163,11 +163,13 @@ private:
   bool travelling_to_meso_goal_ = false;  // メソ層目標へ移動中か
   bool local_step_final_subgoal_ = false;  // local_stepの現在区間が最終目標へ到達するか
   bool local_step_search_rotation_ = false;  // local_step候補探索のため目標方向へ旋回中か
+  bool intermediate_goal_yaw_completed_ = false;  // 最終位置で画角内ノード最少方向を経由済みか
   int64_t local_step_planning_start_id_ = -1;  // 現在のlocal_step経路を計画した最近傍メソ層ノードID
   int64_t last_notified_meso_goal_id_ = -1;  // 最後に到達通知したメソ層ID
   std::size_t waypoint_ = 0;  // 現在追従中の平滑化ウェイポイント番号
   enum class RotateAndGoPhase {
-    ROTATE_TO_TARGET, GO_TO_TARGET, ROTATE_TO_NEXT, ROTATE_TO_FINAL_YAW
+    ROTATE_TO_TARGET, GO_TO_TARGET, ROTATE_TO_NEXT,
+    ROTATE_TO_INTERMEDIATE_YAW, ROTATE_TO_FINAL_YAW
   };
   RotateAndGoPhase rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;  // rotate_and_goの現在フェーズ
   std::size_t rotate_and_go_target_index_=0;  // rotate_and_goの現在目標番号
@@ -384,8 +386,14 @@ private:
     micro_graph_=*msg;
   }
   void goalCallback(const gng_mapper::ExplorationGoal::ConstPtr& msg){
-    if(!have_goal_ || msg->meso_node_id!=goal_.meso_node_id){
+    const bool changed=!have_goal_ ||
+        msg->meso_node_id!=goal_.meso_node_id ||
+        msg->has_intermediate_yaw!=goal_.has_intermediate_yaw ||
+        (msg->has_intermediate_yaw && std::abs(normalizeAngle(
+            msg->intermediate_yaw-goal_.intermediate_yaw))>1.0e-6);
+    if(changed){
       path_planning_wait_started_at_=ros::Time();
+      intermediate_goal_yaw_completed_=false;
     }
     goal_=*msg; have_goal_=true; goal_received_at_=ros::Time::now();
   }
@@ -1730,6 +1738,12 @@ private:
     const bool final_target=target_index+1>=path_.size();
     const geometry_msgs::Pose& target=path_[target_index].pose;
     const double position_error=distance3D(current,target.position);
+    const auto finalYawPhase=[&](){
+      return goal_.has_intermediate_yaw &&
+             !intermediate_goal_yaw_completed_
+          ?RotateAndGoPhase::ROTATE_TO_INTERMEDIATE_YAW
+          :RotateAndGoPhase::ROTATE_TO_FINAL_YAW;
+    };
 
     const auto stagedYawRate=[&](double absolute_yaw_error){
       if(absolute_yaw_error>
@@ -1764,7 +1778,7 @@ private:
     if(rotate_and_go_phase_==RotateAndGoPhase::ROTATE_TO_TARGET &&
        position_error<=waypoint_tolerance_){
       rotate_and_go_phase_=final_target
-        ?RotateAndGoPhase::ROTATE_TO_FINAL_YAW
+        ?finalYawPhase()
           :RotateAndGoPhase::ROTATE_TO_NEXT;
       resetPid();
     }
@@ -1788,7 +1802,7 @@ private:
     if(rotate_and_go_phase_==RotateAndGoPhase::GO_TO_TARGET){
       if(position_error<=waypoint_tolerance_){
         rotate_and_go_phase_=final_target
-            ?RotateAndGoPhase::ROTATE_TO_FINAL_YAW
+            ?finalYawPhase()
             :RotateAndGoPhase::ROTATE_TO_NEXT;
         resetPid();
       }else{
@@ -1864,6 +1878,18 @@ private:
         ++rotate_and_go_target_index_;
         rotate_and_go_travel_yaw_=desired_yaw;
         rotate_and_go_phase_=RotateAndGoPhase::GO_TO_TARGET;
+        resetPid();
+      }
+      publishCommand(command);
+      return;
+    }
+
+    if(rotate_and_go_phase_==RotateAndGoPhase::ROTATE_TO_INTERMEDIATE_YAW){
+      const double yaw_error=rotationCommand(goal_.intermediate_yaw);
+      if(std::abs(yaw_error)<=
+         std::max(0.0,rotate_and_go_yaw_stop_error_)){
+        intermediate_goal_yaw_completed_=true;
+        rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_FINAL_YAW;
         resetPid();
       }
       publishCommand(command);
@@ -2107,13 +2133,23 @@ private:
       command.linear.x=0.0;
       filtered_linear_x_=0.0;
       filtered_linear_x_initialized_=false;
-      yaw_error=normalizeAngle(yawOf(goal_pose.orientation)-current_yaw);
+      const double desired_yaw=goal_.has_intermediate_yaw &&
+          !intermediate_goal_yaw_completed_
+          ?goal_.intermediate_yaw:yawOf(goal_pose.orientation);
+      yaw_error=normalizeAngle(desired_yaw-current_yaw);
       command.angular.z=pidCommand(yaw_error,yaw_pid_,yaw_pid_kp_,
           yaw_pid_ki_,yaw_pid_kd_,dt);
+      if(goal_.has_intermediate_yaw &&
+         !intermediate_goal_yaw_completed_ &&
+         std::abs(yaw_error)<=goal_yaw_tolerance_){
+        intermediate_goal_yaw_completed_=true;
+        resetPid();
+      }
     }
     command.angular.z=std::abs(yaw_error)<std::max(0.0,yaw_command_deadband_)
         ?0.0:std::max(-max_yaw_rate_,std::min(max_yaw_rate_,command.angular.z));
     const bool goal_attitude_reached =
+        (!goal_.has_intermediate_yaw || intermediate_goal_yaw_completed_) &&
         yawDifference(current_yaw,yawOf(goal_pose.orientation))<=
         goal_yaw_tolerance_;
     if(goal_position_error<=waypoint_tolerance_&&goal_attitude_reached){
