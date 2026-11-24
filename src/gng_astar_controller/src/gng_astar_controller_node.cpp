@@ -201,9 +201,11 @@ private:
   int64_t mission_meso_goal_id_ = -1;  // 現在飛行中のメソ層目標ID
   bool travelling_to_meso_goal_ = false;  // メソ層目標へ移動中か
   bool local_step_final_subgoal_ = false;  // local_stepの現在区間が最終目標へ到達するか
+  bool local_step_direct_final_path_active_ = false;  // 最終目標までのA*経路を固定追従中か
   bool local_step_search_rotation_ = false;  // local_step候補探索のため目標方向へ旋回中か
   bool intermediate_goal_yaw_completed_ = false;  // 最終位置で画角内ノード最少方向を経由済みか
   int64_t local_step_planning_start_id_ = -1;  // 現在のlocal_step経路を計画した最近傍メソ層ノードID
+  std::unordered_set<int64_t> selected_local_subgoal_ids_;  // 現最終目標で選択済みの局所サブゴールID
   int64_t last_notified_meso_goal_id_ = -1;  // 最後に到達通知したメソ層ID
   int64_t unavailable_goal_notification_id_ = -1;  // 消失通知済みのメソ層目標ID
   std::size_t waypoint_ = 0;  // 現在追従中の平滑化ウェイポイント番号
@@ -275,6 +277,7 @@ private:
   double local_step_direct_goal_half_angle_ = 1.570796326795;  // 直接A*を許可する前方半角[rad]
   double local_step_search_yaw_rate_ = 0.1;  // 候補なし時の目標方向旋回速度[rad/s]
   double waypoint_tolerance_ = 0.75;  // メソ層・中間ノードの位置到達許容値[m]
+  double waypoint_tolerance_sub_ = 0.4;  // local_stepサブゴールの位置到達許容値[m]
   double goal_yaw_tolerance_ = 0.3;  // マイクロ層撮影姿勢のyaw到達許容値[rad]
   double replan_rate_=5.0;  // 経路計画状態の監視周波数[Hz]
   double cmd_vel_publish_rate_=20.0;  // 速度指令の配信周波数[Hz]
@@ -561,7 +564,7 @@ private:
 
   bool positionReachedAfterConvergence(
       const geometry_msgs::Point& target,double error,
-      ApproachProgress& progress){
+      ApproachProgress& progress,double tolerance){
     const bool same_target=progress.valid &&
         distance3D(progress.target,target)<=1.0e-6;
     if(!same_target){
@@ -574,7 +577,7 @@ private:
     }
     const bool decreasing=error+1.0e-4<progress.previous_error;
     progress.previous_error=error;
-    return error<=waypoint_tolerance_ && !decreasing;
+    return error<=std::max(0.0,tolerance) && !decreasing;
   }
 
   geometry_msgs::Twist applyIntermittentInPlaceRotation(
@@ -1000,6 +1003,7 @@ private:
     rotate_and_go_target_index_=0;
     rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
     local_step_final_subgoal_=false;
+    local_step_direct_final_path_active_=false;
     local_step_search_rotation_=false;
     local_step_planning_start_id_=-1;
     resetPid();
@@ -1549,6 +1553,7 @@ private:
     }
     local_step_search_rotation_=true;
     local_step_final_subgoal_=false;
+    local_step_direct_final_path_active_=false;
     local_step_planning_start_id_=-1;
     travelling_to_meso_goal_=true;
     navigation_state_=NavigationState::WAITING_FOR_PLAN;
@@ -1603,6 +1608,7 @@ private:
       resetPid();
       local_step_search_rotation_=false;
       local_step_final_subgoal_=true;
+      local_step_direct_final_path_active_=true;
       local_step_planning_start_id_=start;
       travelling_to_meso_goal_=true;
       path_planning_wait_started_at_=ros::Time();
@@ -1634,6 +1640,8 @@ private:
     for(const auto& item : meso_nodes){
       const auto& node=item.second;
       if(node.id==local_start_id) continue;
+      if(node.id!=mission_meso_goal_id_ &&
+         selected_local_subgoal_ids_.count(node.id)!=0) continue;
       const double distance=distance3D(current,node.pose.position);
       if(distance<=1.0e-6 || distance>maximum_distance+1.0e-9) continue;
       const double dx=node.pose.position.x-current.x;
@@ -1658,7 +1666,10 @@ private:
 
     local_step_search_rotation_=false;
     local_step_final_subgoal_=subgoal->id==mission_meso_goal_id_;
+    local_step_direct_final_path_active_=false;
     local_step_planning_start_id_=local_start_id;
+    if(!local_step_final_subgoal_)
+      selected_local_subgoal_ids_.insert(subgoal->id);
     preserveCurrentPathAsPrevious();
     path_.clear();
     gng_mapper::GraphNode entry=*edge_entry;
@@ -1700,6 +1711,8 @@ private:
         navigation_state_==NavigationState::FOLLOWING &&
         mission_meso_goal_id_==goal_.meso_node_id;
     if(start_new_mission){
+      if(mission_meso_goal_id_!=goal_.meso_node_id)
+        selected_local_subgoal_ids_.clear();
       mission_meso_goal_id_=goal_.meso_node_id;
       target_micro_sequence_.clear();
       target_micro_index_=0;
@@ -1897,6 +1910,7 @@ private:
         // local_stepでは、自己位置に最も近いmesoノードが計画時から
         // 変わった時点で、同じ最終目標に対する局所経路を作り直す。
         if(meso_path_planning_mode_=="local_step" &&
+           !local_step_direct_final_path_active_ &&
            local_step_planning_start_id_>=0){
           std::unordered_map<int64_t,gng_mapper::GraphNode> meso_nodes;
           for(const auto& node : meso_graph_.nodes)
@@ -2025,6 +2039,7 @@ private:
     rotate_and_go_target_index_=0;
     rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
     local_step_final_subgoal_=false;
+    local_step_direct_final_path_active_=false;
     local_step_search_rotation_=false;
     local_step_planning_start_id_=-1;
     resetPid();
@@ -2047,8 +2062,13 @@ private:
     const bool final_target=target_index+1>=path_.size();
     const geometry_msgs::Pose& target=path_[target_index].pose;
     const double position_error=distance3D(current,target.position);
+    const double active_position_tolerance=
+        meso_path_planning_mode_=="local_step" &&
+        !local_step_final_subgoal_
+        ?waypoint_tolerance_sub_:waypoint_tolerance_;
     const bool position_reached=positionReachedAfterConvergence(
-        target.position,position_error,rotate_waypoint_progress_);
+        target.position,position_error,rotate_waypoint_progress_,
+        active_position_tolerance);
     const auto finalYawPhase=[&](){
       return goal_.has_intermediate_yaw &&
              !intermediate_goal_yaw_completed_
@@ -2347,8 +2367,13 @@ private:
     waiting_rotation_started_at_=ros::Time();
     const geometry_msgs::Pose& goal_pose=smoothed_path_.back();
     const double goal_position_error=distance3D(current,goal_pose.position);
+    const double active_goal_tolerance=
+        meso_path_planning_mode_=="local_step" &&
+        !local_step_final_subgoal_
+        ?waypoint_tolerance_sub_:waypoint_tolerance_;
     const bool goal_position_reached=positionReachedAfterConvergence(
-        goal_pose.position,goal_position_error,final_goal_progress_);
+        goal_pose.position,goal_position_error,final_goal_progress_,
+        active_goal_tolerance);
     if(go_home_active_ && goal_position_reached){
       geometry_msgs::Twist command;
       finishMesoGoal(now,command);
@@ -2375,7 +2400,7 @@ private:
           positionReachedAfterConvergence(
               smoothed_path_[waypoint_].position,
               distance3D(current,smoothed_path_[waypoint_].position),
-              pid_waypoint_progress_)){
+              pid_waypoint_progress_,active_goal_tolerance)){
       ++waypoint_;
       resetPid();
       last_control_time_=now;

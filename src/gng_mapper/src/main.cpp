@@ -123,7 +123,7 @@ public:
             nh.advertise<visualization_msgs::MarkerArray>(
                 "/gng_mapper/macro_keyframe_count_markers", 1);
         exploration_goal_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
-            "/gng_mapper/meso_goal_marker", 1);
+            "/gng_mapper/meso_goal_marker", 2);
         keyframe_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
             "/gng_mapper/keyframe_pose_markers", 1, true);
         current_camera_pose_pub_ = nh.advertise<geometry_msgs::PoseStamped>(
@@ -334,12 +334,16 @@ private:
     float macro_node_merge_distance_ = 7.0f;  // マクロ層ノード統合距離（以下）[m]
     uint32_t macro_covered_yaw_min_keyframes_ = 2;  // 撮影済みyaw区画とみなす最低枚数
     double graph_node_count_log_period_ = 1.0;  // 各層ノード数のINFO出力周期[s]
-    double graph_publish_rate_ = 10.0;  // 階層グラフ配信周波数[Hz]
+    double graph_publish_rate_ = 30.0;  // 階層グラフ配信周波数[Hz]
     double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
     double connectivity_recovery_min_reachable_ratio_ = 0.10;  // 通常探索に必要な到達可能メソ層ノード比率
     double exploration_start_delay_ = 30.0;  // 探索処理開始までの待機時間[s]
     ros::Time node_started_at_;  // Mapper起動時刻
     int64_t selected_meso_goal_id_ = -1;  // 現在選択中のメソ層目標ID
+    std::unordered_set<int64_t> previously_selected_meso_goal_ids_;  // 過去に最終目標として選択済みのメソ層ID
+    Eigen::Vector3f previous_meso_goal_position_ = Eigen::Vector3f::Zero();  // 直前の最終目標位置
+    int64_t previous_meso_goal_macro_id_ = -1;  // 直前の最終目標が属したマクロ層ID
+    bool previous_meso_goal_position_valid_ = false;  // 直前目標位置を距離評価に使えるか
     int64_t selected_macro_goal_id_ = -1;  // 現在継続探索中のマクロ層ID
     float selected_meso_goal_yaw_ = 0.0f;  // 現在目標の撮影yaw[rad]
     float selected_meso_goal_intermediate_yaw_ = 0.0f;  // 位置到達後に経由する未充足方向yaw[rad]
@@ -2059,7 +2063,8 @@ private:
         const ros::Time stamp=ros::Time::now();
         latest_meso_graph_.header.stamp=stamp;
         latest_macro_graph_.header.stamp=stamp;
-        publishMesoGraphMarkers(latest_meso_graph_,selected_meso_goal_id_);
+        publishMesoGraphMarkers(
+            latest_meso_graph_,selected_meso_goal_id_,selected_meso_goal_yaw_);
         publishMacroGraphMarkers(latest_macro_graph_);
         publishMicroGraphMarkers(stamp);
         publishKeyframeMarkers(stamp);
@@ -2193,7 +2198,8 @@ private:
                 std::numeric_limits<std::size_t>::max();
             const auto has_meso_candidate=[&](const MacroNode& macro){
                 for(const auto& node : meso.nodes)
-                    if(node.parent_id==macro.id && node.id!=excluded_id)
+                    if(node.parent_id==macro.id && node.id!=excluded_id &&
+                       previously_selected_meso_goal_ids_.count(node.id)==0)
                         return true;
                 return false;
             };
@@ -2270,11 +2276,16 @@ private:
                 float best_sector_error=
                     std::numeric_limits<float>::infinity();
                 float best_sector_distance=-1.0f;
+                float best_previous_goal_distance=-1.0f;
                 float fallback_error=
                     std::numeric_limits<float>::infinity();
+                const bool prefer_previous_goal_separation=
+                    previous_meso_goal_position_valid_ &&
+                    previous_meso_goal_macro_id_==macro.id;
                 for(const auto& node : meso.nodes){
                     if(node.parent_id!=macro.id ||
                        node.id==excluded_id ||
+                       previously_selected_meso_goal_ids_.count(node.id)!=0 ||
                        reachable_meso_ids.count(node.id)==0) continue;
                     const float dx=static_cast<float>(node.pose.position.x)-
                         macro.position.x();
@@ -2288,18 +2299,36 @@ private:
                     const float bearing=std::atan2(dy,dx);
                     const float error=std::abs(normalize_yaw(
                         bearing-candidate.yaw));
+                    const Eigen::Vector3f node_position(
+                        static_cast<float>(node.pose.position.x),
+                        static_cast<float>(node.pose.position.y),
+                        static_cast<float>(node.pose.position.z));
+                    const float previous_goal_distance=
+                        prefer_previous_goal_separation
+                        ?(node_position-previous_meso_goal_position_).norm()
+                        :0.0f;
                     if(error<fallback_error){
                         fallback_error=error;
                         fallback=&node;
                     }
                     if(error>0.5f*bin_width) continue;
                     if(candidate.node==nullptr ||
-                       error<best_sector_error ||
-                       (error==best_sector_error &&
-                        planar_distance>best_sector_distance)){
+                       (prefer_previous_goal_separation &&
+                        (previous_goal_distance>
+                             best_previous_goal_distance+1.0e-4f ||
+                         (std::abs(previous_goal_distance-
+                              best_previous_goal_distance)<=1.0e-4f &&
+                          (error<best_sector_error ||
+                           (error==best_sector_error &&
+                            planar_distance>best_sector_distance))))) ||
+                       (!prefer_previous_goal_separation &&
+                        (error<best_sector_error ||
+                         (error==best_sector_error &&
+                          planar_distance>best_sector_distance)))){
                         candidate.node=&node;
                         best_sector_error=error;
                         best_sector_distance=planar_distance;
+                        best_previous_goal_distance=previous_goal_distance;
                     }
                 }
                 if(candidate.node==nullptr) candidate.node=fallback;
@@ -2369,7 +2398,8 @@ private:
                     bool has_meso=false;
                     for(const auto& node : meso.nodes){
                         if(node.parent_id==macro.id &&
-                           node.id!=excluded_id){
+                           node.id!=excluded_id &&
+                           previously_selected_meso_goal_ids_.count(node.id)==0){
                             has_meso=true;
                             break;
                         }
@@ -2436,6 +2466,14 @@ private:
               selected_meso_goal_has_intermediate_yaw_=
                   candidate.has_intermediate_yaw;
               selected=candidate.node;
+              previously_selected_meso_goal_ids_.insert(
+                  selected_meso_goal_id_);
+              previous_meso_goal_position_ <<
+                  static_cast<float>(candidate.node->pose.position.x),
+                  static_cast<float>(candidate.node->pose.position.y),
+                  static_cast<float>(candidate.node->pose.position.z);
+              previous_meso_goal_macro_id_=candidate.macro_id;
+              previous_meso_goal_position_valid_=true;
               logDecision("goal selected: meso_id="+
                   std::to_string(selected_meso_goal_id_)+", macro_id="+
                   std::to_string(selected_macro_goal_id_)+", target_yaw="+
@@ -2715,7 +2753,7 @@ private:
 
     void publishMesoGraphMarkers(
         const gng_mapper::TopologicalGraph& meso,
-        int64_t goal_id) {
+        int64_t goal_id,float goal_yaw) {
         visualization_msgs::Marker nodes;
         nodes.header = meso.header;
         nodes.ns = "gng_meso_nodes";
@@ -2770,14 +2808,27 @@ private:
         goal.action = visualization_msgs::Marker::DELETE;
         for (const auto& node : meso.nodes) {
             if (node.id != goal_id) continue;
-            goal.pose = node.pose;
+            goal.pose.position = node.pose.position;
             goal.action = visualization_msgs::Marker::ADD;
             break;
         }
 
+        visualization_msgs::Marker goal_yaw_arrow=goal;
+        goal_yaw_arrow.ns="gng_meso_goal_yaw";
+        goal_yaw_arrow.id=1;
+        goal_yaw_arrow.type=visualization_msgs::Marker::ARROW;
+        goal_yaw_arrow.pose.orientation.x=0.0;
+        goal_yaw_arrow.pose.orientation.y=0.0;
+        goal_yaw_arrow.pose.orientation.z=std::sin(0.5f*goal_yaw);
+        goal_yaw_arrow.pose.orientation.w=std::cos(0.5f*goal_yaw);
+        goal_yaw_arrow.scale.x=0.90;
+        goal_yaw_arrow.scale.y=0.22;
+        goal_yaw_arrow.scale.z=0.22;
+
         meso_nodes_marker_pub_.publish(nodes);
         meso_edges_marker_pub_.publish(edges);
         exploration_goal_marker_pub_.publish(goal);
+        exploration_goal_marker_pub_.publish(goal_yaw_arrow);
     }
 
     std::vector<Eigen::Vector3f> generateFreeSpaceSamples(const Eigen::Vector3f& camera, const Eigen::Vector3f& feature){
