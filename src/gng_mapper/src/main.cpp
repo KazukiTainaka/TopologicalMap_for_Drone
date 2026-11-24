@@ -279,6 +279,7 @@ private:
     bool log_decision_ = true;  // 意思決定をgng_logへ保存するモード
     std::string decision_log_file_ =
         "/home/kazuki/kalibr_ws/gng_log/gng_mapper_decisions.txt";  // 意思決定ログ保存先
+        // "/home/dev/Indoor_drone_slam/ubuntu/slam/third_party/tainaka_gng/gng_log/gng_mapper_decisions.txt"; // 渡邉先生の環境でのパス
     bool map_loaded_ = false;  // 保存地図を正常に復元済みか
     bool completion_map_saved_ = false;  // 現在の完了状態を保存済みか
     bool shutdown_map_save_attempted_ = false;  // 終了時保存を実行済みか
