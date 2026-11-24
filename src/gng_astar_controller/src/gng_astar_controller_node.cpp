@@ -34,6 +34,8 @@ constexpr bool kAltitudeSway = false;  // 高度揺動を有効化するか
 constexpr double kAltitudeSwaySwitchPeriodSec = 3.0;  // 上下切替周期[s]
 constexpr double kAltitudeSwaySpeed = 0.1;  // linear.zへ加える上下速度[m/s]
 constexpr bool kKinematicModelCompare = false;  // 指令値と実運動の比較による停滞復旧を有効化するか
+constexpr bool kGoHomeWhenStopped = true;  // 全ゼロ指令継続時にglobal原点へ帰還するか
+constexpr double kGoHomeStoppedDurationSec = 10.0;  // 帰還を開始する全ゼロ継続時間[s]
 }
 
 class GngAStarController {
@@ -153,6 +155,9 @@ private:
   bool kinematic_previous_pose_valid_=false;  // 比較開始姿勢を保持済みか
   int kinematic_underperformance_count_=0;  // 25%以下が連続した秒数
   bool kinematic_recovery_active_=false;  // 停滞検出後のその場旋回中か
+  ros::Time zero_command_started_at_;  // 全成分ゼロ指令が始まった時刻
+  bool go_home_active_=false;  // global原点への帰還中か
+  bool go_home_completed_=false;  // global原点への帰還を完了したか
   std::vector<gng_mapper::GraphNode> path_;  // 採用したグラフノード列
   std::vector<geometry_msgs::Pose> smoothed_path_;  // 補間・平滑化後の追従経路
   std::vector<geometry_msgs::Pose> previous_smoothed_path_;  // 直前に追従していた退避用経路
@@ -731,6 +736,33 @@ private:
       accumulateKinematicIdeal(now);
       kinematic_last_output_command_=output;
     }
+    const bool all_zero=
+        std::abs(output.linear.x)<1.0e-9 &&
+        std::abs(output.linear.y)<1.0e-9 &&
+        std::abs(output.linear.z)<1.0e-9 &&
+        std::abs(output.angular.x)<1.0e-9 &&
+        std::abs(output.angular.y)<1.0e-9 &&
+        std::abs(output.angular.z)<1.0e-9;
+    if(!all_zero){
+      zero_command_started_at_=ros::Time();
+    }else if(zero_command_started_at_.isZero()){
+      zero_command_started_at_=now;
+    }else if(controller_mode_config::kGoHomeWhenStopped &&
+             !go_home_active_ && !go_home_completed_ && ros::ok() &&
+             !startupActive(now) && inputsFresh(now) &&
+             (now-zero_command_started_at_).toSec()>=
+                 controller_mode_config::kGoHomeStoppedDurationSec){
+      go_home_active_=true;
+      intermediate_goal_yaw_completed_=true;
+      zero_command_started_at_=ros::Time();
+      stopAndClearPath();
+      navigation_state_=NavigationState::WAITING_FOR_PLAN;
+      ROS_WARN_STREAM("/cmd_vel remained zero for "
+          << controller_mode_config::kGoHomeStoppedDurationSec
+          << " seconds; overriding the exploration target with global "
+             "origin and starting go_home_when_stopped");
+      planHomePath();
+    }
     ROS_INFO_STREAM_THROTTLE(std::max(0.0,cmd_vel_log_period_),
         "/cmd_vel linear=[" << output.linear.x << ", "
         << output.linear.y << ", " << output.linear.z
@@ -1044,6 +1076,76 @@ private:
       if(id==start) break;
     }
     return std::vector<int64_t>(reverse.rbegin(),reverse.rend());
+  }
+
+  bool planHomePath(){
+    if(!go_home_active_ || go_home_completed_ ||
+       !have_meso_ || !have_camera_pose_) return false;
+
+    std::unordered_map<int64_t,gng_mapper::GraphNode> nodes;
+    for(const auto& node : meso_graph_.nodes) nodes.emplace(node.id,node);
+    if(nodes.empty()) return false;
+
+    Adjacency adjacency;
+    for(const auto& edge : meso_graph_.edges){
+      if(!nodes.count(edge.from_id) || !nodes.count(edge.to_id)) continue;
+      adjacency[edge.from_id].push_back({edge.to_id,edge.cost});
+      adjacency[edge.to_id].push_back({edge.from_id,edge.cost});
+    }
+
+    geometry_msgs::Point origin;
+    const int64_t start=nearest(nodes,camera_pose_.pose.position);
+    const int64_t home_anchor=nearest(nodes,origin);
+    if(start<0 || home_anchor<0) return false;
+    const std::vector<int64_t> graph_path=
+        findMesoPath(start,home_anchor,nodes,adjacency);
+    if(graph_path.empty()){
+      ROS_WARN_THROTTLE(2.0,
+          "go_home_when_stopped: no meso path reaches the node nearest "
+          "the global origin; retrying after the graph updates");
+      return false;
+    }
+
+    preserveCurrentPathAsPrevious();
+    path_.clear();
+    for(const int64_t id : graph_path) path_.push_back(nodes.at(id));
+
+    gng_mapper::GraphNode home;
+    home.id=-1;
+    home.parent_id=-1;
+    home.pose.position=origin;
+    home.pose.orientation=quaternionFromYaw(
+        cameraForwardYaw(camera_pose_.pose.orientation));
+    if(path_.empty() ||
+       distance3D(path_.back().pose.position,origin)>1.0e-6)
+      path_.push_back(home);
+    else
+      path_.back().pose.orientation=home.pose.orientation;
+
+    mission_meso_goal_id_=home_anchor;
+    travelling_to_meso_goal_=false;
+    local_step_final_subgoal_=true;
+    local_step_search_rotation_=false;
+    local_step_planning_start_id_=start;
+    target_micro_sequence_.clear();
+    target_micro_index_=0;
+    waypoint_=0;
+    buildSmoothedPath(false,false,0,true);
+    waypoint_=smoothed_path_.size()>1?1:0;
+    rotate_and_go_target_index_=0;
+    rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
+    rotate_and_go_travel_yaw_=
+        cameraForwardYaw(camera_pose_.pose.orientation);
+    resetPid();
+    path_planning_wait_started_at_=ros::Time();
+    navigation_state_=NavigationState::FOLLOWING;
+    state_started_at_=ros::Time::now();
+    publishMesoPathIds();
+    publishPathMarker();
+    publishReferencePathMarker(true);
+    ROS_WARN_STREAM("go_home_when_stopped: planned return path via meso "
+        "node " << home_anchor << " to global origin [0, 0, 0]");
+    return true;
   }
 
   std::vector<int64_t> findGentleTurnMesoPath(
@@ -1581,11 +1683,22 @@ private:
       enterOdometryTimeout();
       return;
     }
+    if(go_home_completed_){
+      waiting_rotation_started_at_=ros::Time();
+      publishCommand(geometry_msgs::Twist(),true);
+      return;
+    }
     if(connectivity_recovery_active_ || kinematic_recovery_active_) return;
     if(!inputsFresh(now)){
       path_planning_wait_started_at_=ros::Time();
       stopAndClearPath();
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
+      return;
+    }
+    if(go_home_completed_) return;
+    if(go_home_active_){
+      if(navigation_state_!=NavigationState::FOLLOWING)
+        planHomePath();
       return;
     }
     monitorPathPlanningWait(now);
@@ -1684,7 +1797,8 @@ private:
 
   void finishMesoGoal(const ros::Time& now,
                        geometry_msgs::Twist& command){
-    if(travelling_to_meso_goal_ && mission_meso_goal_id_>=0 &&
+    if(!go_home_active_ && travelling_to_meso_goal_ &&
+       mission_meso_goal_id_>=0 &&
        mission_meso_goal_id_!=last_notified_meso_goal_id_){
       std_msgs::Int64 reached;
       reached.data=mission_meso_goal_id_;
@@ -1704,6 +1818,13 @@ private:
     publishReferencePathMarker(true);
     navigation_state_=NavigationState::CAPTURE_STOP;
     state_started_at_=now;
+    if(go_home_active_){
+      go_home_active_=false;
+      go_home_completed_=true;
+      zero_command_started_at_=ros::Time();
+      ROS_WARN("go_home_when_stopped: global origin reached; holding zero "
+               "velocity command");
+    }
   }
 
   void finishLocalStep(geometry_msgs::Twist& command){
@@ -2059,6 +2180,12 @@ private:
     waiting_rotation_started_at_=ros::Time();
     const geometry_msgs::Pose& goal_pose=smoothed_path_.back();
     const double goal_position_error=distance3D(current,goal_pose.position);
+    if(go_home_active_ && goal_position_error<=waypoint_tolerance_){
+      geometry_msgs::Twist command;
+      finishMesoGoal(now,command);
+      publishCommand(command,true);
+      return;
+    }
     double dt=1.0/std::max(cmd_vel_update_rate_,1.0);
     if(!last_control_time_.isZero())
       dt=std::max(0.001,std::min((now-last_control_time_).toSec(),0.20));
