@@ -122,8 +122,12 @@ public:
             "/gng_mapper/meso_goal_marker", 1);
         keyframe_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
             "/gng_mapper/keyframe_pose_markers", 1, true);
+#if 0
+        // Disabled image-edge visualization publisher. Keep the topic name
+        // here so the previous interface can be restored if needed.
         camera_edge_image_pub_ = nh.advertise<sensor_msgs::Image>(
             "/gng_mapper/camera_edge_image", 1);
+#endif
         current_camera_pose_pub_ = nh.advertise<geometry_msgs::PoseStamped>(
             "/gng_mapper/current_camera_pose", 1);
         connectivity_recovery_direction_pub_ =
@@ -132,8 +136,19 @@ public:
         odometry_watchdog_timer_ = nh.createTimer(
             ros::Duration(1.0 / std::max(odometry_watchdog_rate_, 1.0)),
             &GNGMapper::odometryWatchdogCallback, this);
+        graph_publish_timer_ = nh.createTimer(
+            ros::Duration(1.0 / std::max(graph_publish_rate_, 0.1)),
+            &GNGMapper::graphPublishTimerCallback, this);
+        marker_publish_timer_ = nh.createTimer(
+            ros::Duration(1.0 / std::max(marker_publish_rate_, 0.1)),
+            &GNGMapper::markerPublishTimerCallback, this);
         node_started_at_ = ros::Time::now();
-        if(map_loaded_) publishHierarchicalGraphs(ros::Time::now());
+        latest_graph_stamp_=ros::Time::now();
+        rebuildMesoComponentCache();
+        if(map_loaded_){
+            updateMacroLayer();
+            publishHierarchicalGraphs(latest_graph_stamp_);
+        }
 
     }
 
@@ -170,10 +185,14 @@ private:
     ros::Publisher macro_keyframe_count_marker_pub_;  // マクロ層キーフレーム枚数文字の配信
     ros::Publisher exploration_goal_marker_pub_;  // 選択目標Markerの配信
     ros::Publisher keyframe_marker_pub_;  // キーフレーム姿勢Markerの配信
-    ros::Publisher camera_edge_image_pub_;  // RViz用Canny二値エッジ画像の配信
+#if 0
+    ros::Publisher camera_edge_image_pub_;  // RViz用Canny二値エッジ画像の配信（無効）
+#endif
     ros::Publisher current_camera_pose_pub_;  // 現在カメラ姿勢の配信
     ros::Publisher connectivity_recovery_direction_pub_;  // 低連結時の往復移動方向
     ros::Timer odometry_watchdog_timer_;  // odometry途絶監視タイマー
+    ros::Timer graph_publish_timer_;  // グラフメッセージ配信タイマー
+    ros::Timer marker_publish_timer_;  // RViz Marker配信タイマー
 
     Eigen::Vector3f current_camera_pos_;  // 現在のカメラ位置
     Eigen::Quaternionf current_imu_orientation_ = Eigen::Quaternionf::Identity();  // 現在のIMU姿勢
@@ -193,7 +212,10 @@ private:
     std::vector<KeyframePose> keyframe_poses_;  // 登録済みキーフレーム姿勢
     pcl::PointCloud<pcl::PointXYZ>::Ptr latest_slam_obstacles_{
         new pcl::PointCloud<pcl::PointXYZ>()};  // 最新SLAM障害物点群
+    pcl::KdTreeFLANN<pcl::PointXYZ> latest_slam_obstacle_tree_;  // 障害物近傍検索KdTree
+    bool latest_slam_obstacle_tree_valid_ = false;  // 障害物KdTreeが検索可能か
     bool points_slam_received_ = false;  // SLAM障害物点群を受信済みか
+    uint64_t points_slam_revision_ = 0;  // 障害物点群の更新世代
     Eigen::Vector3f latest_free_space_ray_direction_=
         Eigen::Vector3f::Zero();  // 正面に最も近い安全な自由空間レイ方向
     bool latest_free_space_ray_valid_=false;  // 復旧移動に使える安全レイがあるか
@@ -272,20 +294,23 @@ private:
     int keyframe_max_features_ = 400;  // 画像から検出する特徴点数上限
     float keyframe_marker_length_ = 0.5f;  // キーフレーム三角形の長さ[m]
     float keyframe_marker_width_ = 0.35f;  // キーフレーム三角形の幅[m]
-    double camera_edge_canny_low_threshold_ = 50.0;  // Canny下側閾値
-    double camera_edge_canny_high_threshold_ = 150.0;  // Canny上側閾値
-    int camera_edge_canny_aperture_size_ = 3;  // Canny Sobelカーネルサイズ
+#if 0
+    double camera_edge_canny_low_threshold_ = 50.0;  // Canny下側閾値（無効）
+    double camera_edge_canny_high_threshold_ = 150.0;  // Canny上側閾値（無効）
+    int camera_edge_canny_aperture_size_ = 3;  // Canny Sobelカーネルサイズ（無効）
+#endif
     int meso_max_nodes_ = 300;  // メソ層GNGノード数上限
     double meso_node_limit_expansion_ratio_ = 0.90;  // 上限を拡張する使用率
     int meso_node_limit_increment_ = 100;  // 1回の上限拡張ノード数
     int meso_node_insertion_period_ = 20;  // 標準GNGメソ層ノード追加周期
-    int meso_training_iterations_per_frame_ = 200;  // 1特徴点メッセージ当たりのメソ層学習回数
+    int meso_training_iterations_per_frame_ = 150;  // 1特徴点メッセージ当たりのメソ層学習回数
     float meso_winner_learning_rate_ = 0.005f;  // メソ層第一勝者の学習率
     float meso_neighbour_learning_rate_ = 0.0005f;  // メソ層隣接ノードの学習率
     float meso_min_node_distance_ = 0.40f;  // 標準追加時のメソ層最小間隔[m]
     float meso_node_merge_distance_ = 0.35f;  // メソ層ノード統合距離[m]
     float meso_distant_sample_insert_distance_ = 0.60f;  // 遠隔サンプル即時追加距離[m]
     float new_edge_obstacle_clearance_ = 0.5f;  // エッジ障害物判定距離[m]
+    float meso_edge_recheck_position_change_ = 0.02f;  // エッジ再検査を行う端点移動量[m]
     int meso_edge_obstacle_detection_limit_ = 1;  // メソ層エッジ削除までの障害物検出回数
     int meso_edge_clear_confirmation_limit_ = 5;  // 削除済みエッジ再許可までの安全確認回数
     int meso_isolated_node_removal_confirmation_ = 10;  // 孤立ノード削除までの連続確認回数
@@ -300,7 +325,8 @@ private:
     float macro_node_merge_distance_ = 7.0f;  // マクロ層ノード統合距離（以下）[m]
     uint32_t macro_covered_yaw_min_keyframes_ = 2;  // 撮影済みyaw区画とみなす最低枚数
     double graph_node_count_log_period_ = 1.0;  // 各層ノード数のINFO出力周期[s]
-    double exploration_goal_update_timeout_ = 120.0;  // メソ層目標の最大保持時間[s]
+    double graph_publish_rate_ = 10.0;  // 階層グラフ配信周波数[Hz]
+    double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
     double connectivity_recovery_min_reachable_ratio_ = 0.10;  // 通常探索に必要な到達可能メソ層ノード比率
     double exploration_start_delay_ = 30.0;  // 探索処理開始までの待機時間[s]
     ros::Time node_started_at_;  // Mapper起動時刻
@@ -343,12 +369,10 @@ private:
 
     void newMesoGoalRequestCallback(const std_msgs::Int64::ConstPtr& msg){
         if(msg->data<0 || msg->data!=selected_meso_goal_id_) return;
-        // Use the existing target-replacement path without reporting a false
-        // vehicle arrival. The next graph update selects another meso node.
-        reached_meso_goal_id_ = msg->data;
-        meso_goal_reached_pending_ = true;
-        ROS_WARN_STREAM("controller could not generate a path to meso goal "
-            << msg->data << " for 10 seconds; selecting another goal");
+        // Goal replacement is arrival-driven. A planning timeout must not be
+        // converted into a false vehicle-arrival event.
+        ROS_WARN_STREAM("controller requested replacement of meso goal "
+            << msg->data << ", but the mapper keeps it until arrival");
     }
 
     void plannedMesoPathCallback(
@@ -589,15 +613,9 @@ private:
         // reachable and therefore receives a macro edge, regardless of the
         // distance between their representative positions.
         macro_edges_.clear();
-        std::unordered_set<int> visited_meso_indices;
-        for(const auto& seed : gng_.nodes){
-            if(seed.id<0 || visited_meso_indices.count(seed.id)!=0) continue;
-            std::vector<int> pending(1,seed.id);
-            visited_meso_indices.insert(seed.id);
+        for(const auto& component_item : meso_component_nodes_){
             std::set<int64_t> component_macro_ids;
-            while(!pending.empty()){
-                const int current=pending.back();
-                pending.pop_back();
+            for(const int current : component_item.second){
                 if(current<0 ||
                    current>=static_cast<int>(gng_.nodes.size()) ||
                    gng_.nodes[current].id<0) continue;
@@ -605,15 +623,6 @@ private:
                     gng_.nodes[current].persistent_id);
                 if(parent!=meso_to_macro_.end())
                     component_macro_ids.insert(parent->second);
-                const auto neighbours=gng_.edges_per_node.find(current);
-                if(neighbours==gng_.edges_per_node.end()) continue;
-                for(const int neighbour : neighbours->second){
-                    if(neighbour<0 ||
-                       neighbour>=static_cast<int>(gng_.nodes.size()) ||
-                       gng_.nodes[neighbour].id<0) continue;
-                    if(visited_meso_indices.insert(neighbour).second)
-                        pending.push_back(neighbour);
-                }
             }
             for(auto first=component_macro_ids.begin();
                 first!=component_macro_ids.end();++first){
@@ -766,10 +775,20 @@ private:
         uint32_t consecutive_detections = 0;
         uint32_t consecutive_clear = 0;
         bool blocked = false;
+        bool checked = false;
+        uint64_t obstacle_revision = 0;
+        Eigen::Vector3f last_start = Eigen::Vector3f::Zero();
+        Eigen::Vector3f last_end = Eigen::Vector3f::Zero();
     };
     std::map<PersistentEdge, MesoEdgeObstacleState> meso_edge_obstacle_states_;
     std::unordered_map<uint64_t, uint32_t> meso_isolated_node_counts_;
     std::map<PersistentEdge, uint32_t> meso_node_merge_counts_;
+    std::unordered_map<uint64_t,int> meso_component_id_;  // 永続meso ID別連結成分
+    std::unordered_map<int,std::vector<int>> meso_component_nodes_;  // 成分別内部ノードID
+    gng_mapper::TopologicalGraph latest_meso_graph_;  // Marker用最新mesoグラフ
+    gng_mapper::TopologicalGraph latest_macro_graph_;  // Marker用最新macroグラフ
+    bool graph_cache_valid_ = false;  // Marker用グラフを生成済みか
+    ros::Time latest_graph_stamp_;  // 最新学習結果の時刻
 
     std::set<PersistentEdge> mesoPersistentEdges() const {
         std::set<PersistentEdge> result;
@@ -1152,6 +1171,8 @@ private:
         const uint32_t clear_limit=static_cast<uint32_t>(
             std::max(meso_edge_clear_confirmation_limit_,1));
         std::vector<std::pair<int,int>> edges_to_remove;
+        std::vector<int> obstacle_candidate_indices;
+        std::vector<float> obstacle_candidate_squared_distances;
         for(const auto& item : gng_.edges_per_node){
             const int from=item.first;
             if(from<0 || from>=static_cast<int>(gng_.nodes.size()) ||
@@ -1174,12 +1195,47 @@ private:
                     continue;
                 }
 
-                const Eigen::Vector3f start=gng_.nodes[from].weight;
-                const Eigen::Vector3f end=gng_.nodes[to].weight;
+                const bool from_is_first=
+                    gng_.nodes[from].persistent_id==persistent.first;
+                const Eigen::Vector3f start=from_is_first
+                    ?gng_.nodes[from].weight:gng_.nodes[to].weight;
+                const Eigen::Vector3f end=from_is_first
+                    ?gng_.nodes[to].weight:gng_.nodes[from].weight;
+                MesoEdgeObstacleState& state=
+                    meso_edge_obstacle_states_[persistent];
+                const float movement_threshold=std::max(
+                    0.0f,meso_edge_recheck_position_change_);
+                const bool endpoints_changed=!state.checked ||
+                    (start-state.last_start).norm()>=movement_threshold ||
+                    (end-state.last_end).norm()>=movement_threshold;
+                const bool obstacles_changed=
+                    state.obstacle_revision!=points_slam_revision_;
+                const bool previously_unsafe=state.blocked ||
+                    state.consecutive_detections>0;
+                if(!endpoints_changed && !obstacles_changed &&
+                   !previously_unsafe) continue;
+
                 const Eigen::Vector3f segment=end-start;
                 const float length_squared=segment.squaredNorm();
                 bool unsafe=false;
-                for(const auto& obstacle : obstacles.points){
+                obstacle_candidate_indices.clear();
+                obstacle_candidate_squared_distances.clear();
+                const Eigen::Vector3f midpoint=0.5f*(start+end);
+                const float candidate_radius=
+                    0.5f*std::sqrt(std::max(0.0f,length_squared))+clearance;
+                if(latest_slam_obstacle_tree_valid_){
+                    const pcl::PointXYZ midpoint_query(
+                        midpoint.x(),midpoint.y(),midpoint.z());
+                    latest_slam_obstacle_tree_.radiusSearch(
+                        midpoint_query,candidate_radius,
+                        obstacle_candidate_indices,
+                        obstacle_candidate_squared_distances);
+                }
+                for(const int obstacle_index : obstacle_candidate_indices){
+                    if(obstacle_index<0 ||
+                       obstacle_index>=static_cast<int>(obstacles.points.size()))
+                        continue;
+                    const auto& obstacle=obstacles.points[obstacle_index];
                     const Eigen::Vector3f point(
                         obstacle.x,obstacle.y,obstacle.z);
                     float ratio=0.0f;
@@ -1193,8 +1249,10 @@ private:
                         break;
                     }
                 }
-                MesoEdgeObstacleState& state=
-                    meso_edge_obstacle_states_[persistent];
+                state.checked=true;
+                state.obstacle_revision=points_slam_revision_;
+                state.last_start=start;
+                state.last_end=end;
                 if(unsafe){
                     state.consecutive_clear=0;
                     if(state.consecutive_detections<detection_limit)
@@ -1334,26 +1392,22 @@ private:
         return static_cast<int>(nodes_to_remove.size());
     }
 
-    int removeSmallMesoConnectedComponents(){
-        std::size_t active_node_count=0;
-        for(const auto& node : gng_.nodes)
-            if(node.id>=0) ++active_node_count;
-        const double component_size_threshold=
-            static_cast<double>(active_node_count)*
-            std::max(0.0,meso_small_component_ratio_);
-        if(component_size_threshold<=0.0) return 0;
-
+    void rebuildMesoComponentCache(){
+        meso_component_id_.clear();
+        meso_component_nodes_.clear();
         std::unordered_set<int> visited;
-        std::vector<int> nodes_to_remove;
+        int component_id=0;
         for(const auto& seed : gng_.nodes){
             if(seed.id<0 || visited.count(seed.id)!=0) continue;
-            std::vector<int> component;
             std::vector<int> pending(1,seed.id);
             visited.insert(seed.id);
+            auto& component=meso_component_nodes_[component_id];
             while(!pending.empty()){
                 const int node_id=pending.back();
                 pending.pop_back();
                 component.push_back(node_id);
+                meso_component_id_[gng_.nodes[node_id].persistent_id]=
+                    component_id;
                 const auto neighbours=gng_.edges_per_node.find(node_id);
                 if(neighbours==gng_.edges_per_node.end()) continue;
                 for(const int neighbour_id : neighbours->second){
@@ -1364,6 +1418,22 @@ private:
                         pending.push_back(neighbour_id);
                 }
             }
+            ++component_id;
+        }
+    }
+
+    int removeSmallMesoConnectedComponents(){
+        std::size_t active_node_count=0;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0) ++active_node_count;
+        const double component_size_threshold=
+            static_cast<double>(active_node_count)*
+            std::max(0.0,meso_small_component_ratio_);
+        if(component_size_threshold<=0.0) return 0;
+
+        std::vector<int> nodes_to_remove;
+        for(const auto& component_item : meso_component_nodes_){
+            const auto& component=component_item.second;
             bool contains_frozen_node=false;
             for(const int node_id : component){
                 if(gng_.isFrozenNode(node_id)){
@@ -1377,6 +1447,7 @@ private:
                     nodes_to_remove.end(),component.begin(),component.end());
         }
         for(const int node_id : nodes_to_remove) gng_.removeNode(node_id);
+        if(!nodes_to_remove.empty()) rebuildMesoComponentCache();
 
         std::unordered_set<uint64_t> active_persistent_ids;
         for(const auto& node : gng_.nodes)
@@ -1411,31 +1482,53 @@ private:
         const uint32_t confirmation=static_cast<uint32_t>(
             std::max(meso_node_merge_confirmation_,1));
         std::vector<int> active_ids;
-        for(const auto& node : gng_.nodes)
-            if(node.id>=0) active_ids.push_back(node.id);
+        pcl::PointCloud<pcl::PointXYZ>::Ptr node_cloud(
+            new pcl::PointCloud<pcl::PointXYZ>());
+        for(const auto& node : gng_.nodes){
+            if(node.id<0) continue;
+            active_ids.push_back(node.id);
+            node_cloud->push_back(pcl::PointXYZ(
+                node.weight.x(),node.weight.y(),node.weight.z()));
+        }
+        if(active_ids.size()<2) return 0;
+        pcl::KdTreeFLANN<pcl::PointXYZ> node_tree;
+        node_tree.setInputCloud(node_cloud);
         std::set<PersistentEdge> close_pairs;
         int closest_first=-1;
         int closest_second=-1;
         float closest_distance=std::numeric_limits<float>::infinity();
+        std::vector<int> neighbour_indices;
+        std::vector<float> neighbour_squared_distances;
         for(std::size_t i=0;i<active_ids.size();++i){
-            for(std::size_t j=i+1;j<active_ids.size();++j){
-                if(gng_.isFrozenNode(active_ids[i]) ||
-                   gng_.isFrozenNode(active_ids[j])) continue;
-                const float distance=(gng_.nodes[active_ids[i]].weight-
-                    gng_.nodes[active_ids[j]].weight).norm();
-                if(distance>threshold) continue;
+            neighbour_indices.clear();
+            neighbour_squared_distances.clear();
+            if(node_tree.radiusSearch(node_cloud->points[i],threshold,
+                   neighbour_indices,neighbour_squared_distances)<=0)
+                continue;
+            for(std::size_t result=0;
+                result<neighbour_indices.size();++result){
+                const int neighbour_index=neighbour_indices[result];
+                if(neighbour_index<=static_cast<int>(i) ||
+                   neighbour_index>=static_cast<int>(active_ids.size()))
+                    continue;
+                const int first_id=active_ids[i];
+                const int second_id=active_ids[neighbour_index];
+                if(gng_.isFrozenNode(first_id) ||
+                   gng_.isFrozenNode(second_id)) continue;
+                const float distance=std::sqrt(std::max(
+                    0.0f,neighbour_squared_distances[result]));
                 const PersistentEdge pair(
-                    std::min(gng_.nodes[active_ids[i]].persistent_id,
-                             gng_.nodes[active_ids[j]].persistent_id),
-                    std::max(gng_.nodes[active_ids[i]].persistent_id,
-                             gng_.nodes[active_ids[j]].persistent_id));
+                    std::min(gng_.nodes[first_id].persistent_id,
+                             gng_.nodes[second_id].persistent_id),
+                    std::max(gng_.nodes[first_id].persistent_id,
+                             gng_.nodes[second_id].persistent_id));
                 close_pairs.insert(pair);
                 uint32_t& count=meso_node_merge_counts_[pair];
                 if(count<confirmation) ++count;
                 if(count>=confirmation && distance<closest_distance){
                     closest_distance=distance;
-                    closest_first=active_ids[i];
-                    closest_second=active_ids[j];
+                    closest_first=first_id;
+                    closest_second=second_id;
                 }
             }
         }
@@ -1522,6 +1615,7 @@ private:
             ray_feature_previous_positions_.clear();
             latest_slam_obstacles_->clear();
             points_slam_received_=false;
+            latest_slam_obstacle_tree_valid_=false;
             current_camera_pos_.setZero();
             current_imu_orientation_ = Eigen::Quaternionf::Identity();
             geometry_msgs::Vector3Stamped recovery;
@@ -1680,6 +1774,9 @@ private:
             return;
         }
 
+#if 0
+        // Disabled Canny edge extraction. The RGB image remains subscribed
+        // below for optical-flow keyframe selection.
         cv::Mat edge_image;
         int aperture=std::max(3,camera_edge_canny_aperture_size_);
         if(aperture%2==0) ++aperture;
@@ -1694,6 +1791,7 @@ private:
             cv_bridge::CvImage(
                 msg->header,sensor_msgs::image_encodings::MONO8,edge_image)
                 .toImageMsg());
+#endif
 
         if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_){
             // Open-VINSの位置姿勢出力より前に届いた画像は採用しない。
@@ -1794,6 +1892,10 @@ private:
 
         latest_slam_obstacles_=obstacle_cloud;
         points_slam_received_=true;
+        latest_slam_obstacle_tree_valid_=!obstacle_cloud->empty();
+        if(latest_slam_obstacle_tree_valid_)
+            latest_slam_obstacle_tree_.setInputCloud(obstacle_cloud);
+        ++points_slam_revision_;
     }
 
     void loopFCallback(const sensor_msgs::PointCloud::ConstPtr& msg){
@@ -1871,10 +1973,8 @@ private:
         // loop_feats remains the source of free-space rays, but is never
         // reused as an obstacle cloud when points_slam is absent or empty.
         const auto obstacle_cloud=latest_slam_obstacles_;
-        if(!obstacle_cloud->empty() && !free_space_samples.empty()){
-            pcl::KdTreeFLANN<pcl::PointXYZ> obstacle_tree;
-            obstacle_tree.setInputCloud(obstacle_cloud);
-
+        if(latest_slam_obstacle_tree_valid_ &&
+           !obstacle_cloud->empty() && !free_space_samples.empty()){
             const float minimum_clearance =
                 std::max(free_space_obstacle_clearance_, 0.0f);
             const float minimum_clearance_squared =
@@ -1886,7 +1986,7 @@ private:
 
             for(const auto& sample : free_space_samples){
                 const pcl::PointXYZ query(sample.x(), sample.y(), sample.z());
-                if(obstacle_tree.nearestKSearch(
+                if(latest_slam_obstacle_tree_.nearestKSearch(
                        query, 1, nearest_index, nearest_squared_distance) > 0 &&
                    nearest_squared_distance.front() >= minimum_clearance_squared){
                     collision_free_samples.push_back(sample);
@@ -1929,11 +2029,31 @@ private:
             // Temporarily disabled: keep meso nodes in connected components
             // other than the component containing the current-nearest node.
             // retainCurrentMesoConnectedComponent(camera_pose.position);
+            rebuildMesoComponentCache();
             removeSmallMesoConnectedComponents();
             expandMesoNodeLimitIfNeeded();
             updateMacroLayer();
-            publishHierarchicalGraphs(msg->header.stamp);
+            latest_graph_stamp_=msg->header.stamp;
         }
+    }
+
+    void graphPublishTimerCallback(const ros::TimerEvent&){
+        if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_)
+            return;
+        const ros::Time stamp=latest_graph_stamp_.isZero()
+            ?ros::Time::now():latest_graph_stamp_;
+        publishHierarchicalGraphs(stamp);
+    }
+
+    void markerPublishTimerCallback(const ros::TimerEvent&){
+        if(!graph_cache_valid_) return;
+        const ros::Time stamp=ros::Time::now();
+        latest_meso_graph_.header.stamp=stamp;
+        latest_macro_graph_.header.stamp=stamp;
+        publishMesoGraphMarkers(latest_meso_graph_,selected_meso_goal_id_);
+        publishMacroGraphMarkers(latest_macro_graph_);
+        publishMicroGraphMarkers(stamp);
+        publishKeyframeMarkers(stamp);
     }
 
     void publishHierarchicalGraphs(const ros::Time& stamp){
@@ -1968,22 +2088,6 @@ private:
         // node nearest to the current camera position. Goal-area (macro)
         // selection remains unchanged; this set filters only the final meso
         // goal candidates inside the selected macro area.
-        std::unordered_map<int64_t,std::vector<int64_t>> meso_adjacency;
-        for(const auto& item : gng_.edges_per_node){
-            const int from_index=item.first;
-            if(from_index<0 ||
-               from_index>=static_cast<int>(gng_.nodes.size()) ||
-               gng_.nodes[from_index].id<0) continue;
-            const int64_t from_id=static_cast<int64_t>(
-                gng_.nodes[from_index].persistent_id);
-            for(const int to_index : item.second){
-                if(to_index<0 ||
-                   to_index>=static_cast<int>(gng_.nodes.size()) ||
-                   gng_.nodes[to_index].id<0) continue;
-                meso_adjacency[from_id].push_back(static_cast<int64_t>(
-                    gng_.nodes[to_index].persistent_id));
-            }
-        }
         const Eigen::Vector3f goal_selection_position=
             cameraPoseAt(stamp).position;
         int64_t nearest_current_meso_id=-1;
@@ -2003,16 +2107,17 @@ private:
         }
         std::unordered_set<int64_t> reachable_meso_ids;
         if(nearest_current_meso_id>=0){
-            std::vector<int64_t> pending(1,nearest_current_meso_id);
-            reachable_meso_ids.insert(nearest_current_meso_id);
-            while(!pending.empty()){
-                const int64_t current_id=pending.back();
-                pending.pop_back();
-                const auto neighbours=meso_adjacency.find(current_id);
-                if(neighbours==meso_adjacency.end()) continue;
-                for(const int64_t neighbour_id : neighbours->second)
-                    if(reachable_meso_ids.insert(neighbour_id).second)
-                        pending.push_back(neighbour_id);
+            const auto component=meso_component_id_.find(
+                static_cast<uint64_t>(nearest_current_meso_id));
+            if(component!=meso_component_id_.end()){
+                const auto nodes=meso_component_nodes_.find(component->second);
+                if(nodes!=meso_component_nodes_.end())
+                    for(const int node_index : nodes->second)
+                        if(node_index>=0 &&
+                           node_index<static_cast<int>(gng_.nodes.size()) &&
+                           gng_.nodes[node_index].id>=0)
+                            reachable_meso_ids.insert(static_cast<int64_t>(
+                                gng_.nodes[node_index].persistent_id));
             }
         }
         const double reachable_ratio=meso.nodes.empty()?0.0:
@@ -2263,13 +2368,9 @@ private:
             }
             return result;
         };
-        const GoalCandidate best_candidate=goal_selection_enabled
-            ?select_goal(-1):GoalCandidate();
-        if(best_candidate.node!=nullptr) least_id=best_candidate.node->id;
-
-        // Keep the selected target regardless of graph/keyframe updates. Select
-        // another target only when it is reached or its 120-second lifetime
-        // expires.
+        // Keep the selected target without reevaluating all candidates at the
+        // graph publication rate. Candidate selection runs only for the first
+        // target, after an actual arrival, or if the selected node disappeared.
         auto find_meso = [&meso](int64_t id) -> const gng_mapper::GraphNode* {
             for(const auto& node : meso.nodes) if(node.id==id) return &node;
             return nullptr;
@@ -2284,46 +2385,31 @@ private:
             meso_goal_reached_pending_=false;
         }else{
           selected=find_meso(selected_meso_goal_id_);
-          if(selected!=nullptr &&
-             reachable_meso_ids.count(selected_meso_goal_id_)==0)
-              selected=nullptr;
-          if(selected==nullptr){
-            selected_meso_goal_id_=least_id;
-            selected_macro_goal_id_=best_candidate.macro_id;
-            selected_meso_goal_yaw_=best_candidate.yaw;
-            selected=find_meso(selected_meso_goal_id_);
-            selected_meso_goal_since_=now;
-            meso_goal_reached_pending_=false;
-          }
-          else {
-            if(meso_goal_reached_pending_ &&
-               reached_meso_goal_id_!=selected_meso_goal_id_){
+          if(meso_goal_reached_pending_ &&
+             reached_meso_goal_id_!=selected_meso_goal_id_){
               reached_meso_goal_id_=-1;
               meso_goal_reached_pending_=false;
-            }
-            const bool reached = meso_goal_reached_pending_ &&
-                reached_meso_goal_id_==selected_meso_goal_id_;
-            const bool timed_out = exploration_goal_update_timeout_>0.0 &&
-                (now-selected_meso_goal_since_).toSec()>=
-                    exploration_goal_update_timeout_;
-            bool selected_macro_complete=false;
-            for(const auto& macro : macro_nodes_)
-                if(macro.id==selected_macro_goal_id_){
-                    selected_macro_complete=six_sectors_complete(macro);
-                    break;
-                }
-            if(reached || timed_out || selected_macro_complete){
-            const GoalCandidate alternative=select_goal(selected_meso_goal_id_);
-            if(alternative.node!=nullptr){
-                selected_meso_goal_id_=alternative.node->id;
-                selected_macro_goal_id_=alternative.macro_id;
-                selected_meso_goal_yaw_=alternative.yaw;
-                selected=alternative.node;
+          }
+          const bool reached=selected!=nullptr &&
+              meso_goal_reached_pending_ &&
+              reached_meso_goal_id_==selected_meso_goal_id_;
+          if(selected==nullptr || reached){
+            const int64_t excluded_id=reached
+                ?selected_meso_goal_id_:-1;
+            const GoalCandidate candidate=select_goal(excluded_id);
+            if(candidate.node!=nullptr){
+              selected_meso_goal_id_=candidate.node->id;
+              selected_macro_goal_id_=candidate.macro_id;
+              selected_meso_goal_yaw_=candidate.yaw;
+              selected=candidate.node;
+            }else if(selected==nullptr){
+              selected_meso_goal_id_=-1;
+              selected_macro_goal_id_=-1;
+              selected_meso_goal_yaw_=0.0f;
             }
             selected_meso_goal_since_=now;
             reached_meso_goal_id_=-1;
             meso_goal_reached_pending_=false;
-            }
           }
         }
         least_id=selected_meso_goal_id_;
@@ -2357,6 +2443,7 @@ private:
                 meso.edges.push_back(edge);
             }
         }
+        latest_meso_graph_=meso;
         meso_graph_pub_.publish(meso);
         publishMacroGraph(stamp);
         publishMicroGraph(stamp);
@@ -2366,7 +2453,7 @@ private:
             goal.pose.orientation.z=std::sin(0.5f*selected_meso_goal_yaw_);
             goal.pose.orientation.w=std::cos(0.5f*selected_meso_goal_yaw_);
             exploration_goal_pub_.publish(goal); }
-        publishMesoGraphMarkers(meso, least_id);
+        graph_cache_valid_=true;
         ROS_INFO_STREAM_THROTTLE(
             std::max(0.1,graph_node_count_log_period_),
             "graph node counts: micro=" << micro_nodes_.size()
@@ -2400,7 +2487,6 @@ private:
             graph.nodes.push_back(node);
         }
         micro_graph_pub_.publish(graph);
-        publishMicroGraphMarkers(stamp);
     }
 
     void publishMicroGraphMarkers(const ros::Time& stamp){
@@ -2479,8 +2565,8 @@ private:
             edge.cost=edge.distance;
             macro_graph.edges.push_back(edge);
         }
+        latest_macro_graph_=macro_graph;
         macro_graph_pub_.publish(macro_graph);
-        publishMacroGraphMarkers(macro_graph);
     }
 
     void publishMacroGraphMarkers(
