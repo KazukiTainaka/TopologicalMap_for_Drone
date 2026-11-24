@@ -1,0 +1,7 @@
+<launch>
+  <node pkg="gng_astar_controller"
+        type="gng_astar_controller_node"
+        name="gng_astar_controller"
+        launch-prefix="stdbuf -oL -eL"
+        output="screen"/>
+</launch>

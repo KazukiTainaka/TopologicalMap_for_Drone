@@ -1,0 +1,8 @@
+int64 id
+int64 parent_id
+geometry_msgs/Pose pose
+uint32 observation_count
+uint32 assigned_meso_count
+uint32 assigned_keyframe_count
+uint32[12] keyframe_yaw_bin_counts
+uint32 visible_meso_node_count

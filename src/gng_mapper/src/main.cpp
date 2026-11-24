@@ -1,0 +1,2693 @@
+#include <ros/ros.h>
+#include "gng_mapper/GrowingNeuralGas.hpp"
+#include <gng_mapper/TopologicalGraph.h>
+#include <gng_mapper/ExplorationGoal.h>
+#include <geometry_msgs/PoseStamped.h>
+#include <geometry_msgs/Vector3Stamped.h>
+#include <nav_msgs/Odometry.h>
+#include <Eigen/Dense>
+#include <sensor_msgs/PointCloud.h>
+#include <sensor_msgs/PointCloud2.h>
+#include <sensor_msgs/point_cloud2_iterator.h>
+#include <sensor_msgs/Image.h>
+#include <sensor_msgs/image_encodings.h>
+#include <std_msgs/Int64.h>
+#include <std_msgs/Int64MultiArray.h>
+#include <visualization_msgs/Marker.h>
+#include <visualization_msgs/MarkerArray.h>
+#include <cv_bridge/cv_bridge.h>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
+#include <pcl/kdtree/kdtree_flann.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <map>
+#include <set>
+#include <array>
+#include <algorithm>
+#include <cstdint>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+class GNGMapper
+{
+public:
+
+    GNGMapper(ros::NodeHandle& nh)
+        : gng_(3)
+    {
+        gng_.configure(
+            meso_max_nodes_, meso_node_insertion_period_,
+            meso_training_iterations_per_frame_, meso_winner_learning_rate_,
+            meso_neighbour_learning_rate_, meso_min_node_distance_);
+        gng_.configureAdaptiveLearning(
+            static_cast<uint32_t>(std::max(meso_stable_observation_count_, 0)),
+            static_cast<uint32_t>(std::max(meso_fixed_observation_count_, 0)),
+            meso_stable_learning_scale_, meso_fixed_learning_scale_);
+        if(!load_map_on_startup_ || !loadMapState()) initializeMacroLayer();
+        odom_sub_ =
+            nh.subscribe(
+                "/run_subscribe_msckf/odomimu",
+                10,
+                &GNGMapper::odomCallback,
+                this
+            );
+
+        points_slam_sub_ =
+            nh.subscribe(
+                "/run_subscribe_msckf/points_slam",
+                1,
+                &GNGMapper::pointsSlamCallback,
+                this
+            );
+
+        loopF_sub_ = nh.subscribe(
+            "/run_subscribe_msckf/loop_feats", 1,
+            &GNGMapper::loopFCallback, this);
+
+        loop_pose_sub_ = nh.subscribe(
+            "/run_subscribe_msckf/loop_pose", 10,
+            &GNGMapper::loopPoseCallback, this);
+
+        loop_extrinsic_sub_ = nh.subscribe(
+            "/run_subscribe_msckf/loop_extrinsic", 10,
+            &GNGMapper::loopExtrinsicCallback, this);
+
+        image_sub_ = nh.subscribe(
+            "/camera/color/image_raw", 1,
+            &GNGMapper::imageCallback, this);
+
+        reached_meso_goal_sub_ = nh.subscribe(
+            "/gng_astar_controller/reached_meso_goal", 10,
+            &GNGMapper::reachedMesoGoalCallback, this);
+        new_meso_goal_request_sub_ = nh.subscribe(
+            "/gng_astar_controller/request_new_meso_goal", 10,
+            &GNGMapper::newMesoGoalRequestCallback, this);
+        planned_meso_path_sub_ = nh.subscribe(
+            "/gng_astar_controller/planned_meso_path_ids", 1,
+            &GNGMapper::plannedMesoPathCallback, this);
+
+        meso_graph_pub_ = nh.advertise<gng_mapper::TopologicalGraph>(
+            "/gng_mapper/meso_graph", 1, true);
+        macro_graph_pub_ = nh.advertise<gng_mapper::TopologicalGraph>(
+            "/gng_mapper/macro_graph", 1, true);
+        micro_graph_pub_ = nh.advertise<gng_mapper::TopologicalGraph>(
+            "/gng_mapper/micro_graph", 1, true);
+        micro_nodes_marker_pub_ =
+            nh.advertise<visualization_msgs::MarkerArray>(
+                "/gng_mapper/micro_graph_nodes_marker", 1, true);
+        exploration_goal_pub_ = nh.advertise<gng_mapper::ExplorationGoal>(
+            "/gng_mapper/most_unexplored_meso_node", 1);
+        meso_nodes_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
+            "/gng_mapper/meso_graph_nodes_marker", 1);
+        meso_edges_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
+            "/gng_mapper/meso_graph_edges_marker", 1);
+        macro_nodes_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
+            "/gng_mapper/macro_graph_nodes_marker", 1);
+        macro_edges_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
+            "/gng_mapper/macro_graph_edges_marker", 1);
+        macro_keyframe_count_marker_pub_ =
+            nh.advertise<visualization_msgs::MarkerArray>(
+                "/gng_mapper/macro_keyframe_count_markers", 1);
+        exploration_goal_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
+            "/gng_mapper/meso_goal_marker", 1);
+        keyframe_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
+            "/gng_mapper/keyframe_pose_markers", 1, true);
+        camera_edge_image_pub_ = nh.advertise<sensor_msgs::Image>(
+            "/gng_mapper/camera_edge_image", 1);
+        current_camera_pose_pub_ = nh.advertise<geometry_msgs::PoseStamped>(
+            "/gng_mapper/current_camera_pose", 1);
+        connectivity_recovery_direction_pub_ =
+            nh.advertise<geometry_msgs::Vector3Stamped>(
+                "/gng_mapper/connectivity_recovery_direction", 1, true);
+        odometry_watchdog_timer_ = nh.createTimer(
+            ros::Duration(1.0 / std::max(odometry_watchdog_rate_, 1.0)),
+            &GNGMapper::odometryWatchdogCallback, this);
+        node_started_at_ = ros::Time::now();
+        if(map_loaded_) publishHierarchicalGraphs(ros::Time::now());
+
+    }
+
+    ~GNGMapper(){
+        // Fallback for shutdown paths where the ROS shutdown callback was not
+        // invoked before this object was destroyed.
+        saveMapOnShutdown();
+    }
+
+    void saveOnShutdown(){
+        saveMapOnShutdown();
+    }
+
+private:
+
+    ros::Subscriber odom_sub_;  // Open-VINSのIMU odometry購読
+    ros::Subscriber points_slam_sub_;  // Open-VINS SLAM三次元特徴点の購読
+    ros::Subscriber loopF_sub_;  // 自由空間レイ終端用の追跡特徴点購読
+    ros::Subscriber loop_pose_sub_;  // Open-VINSループ姿勢の購読
+    ros::Subscriber loop_extrinsic_sub_;  // IMU・カメラ外部変換の購読
+    ros::Subscriber image_sub_;  // キーフレーム判定用RGB画像の購読
+    ros::Subscriber reached_meso_goal_sub_;  // メソ層目標到達通知の購読
+    ros::Subscriber new_meso_goal_request_sub_;  // 目標再選択要求の購読
+    ros::Subscriber planned_meso_path_sub_;  // 固定対象となる計画経路IDの購読
+    ros::Publisher meso_graph_pub_;  // メソ層グラフの配信
+    ros::Publisher macro_graph_pub_;  // マクロ層グラフの配信
+    ros::Publisher micro_graph_pub_;  // 初回撮影姿勢micro層の配信
+    ros::Publisher micro_nodes_marker_pub_;  // micro撮影位置姿勢の矢印Marker配信
+    ros::Publisher exploration_goal_pub_;  // 未探索メソ層目標の配信
+    ros::Publisher meso_nodes_marker_pub_;  // メソ層ノードMarkerの配信
+    ros::Publisher meso_edges_marker_pub_;  // メソ層エッジMarkerの配信
+    ros::Publisher macro_nodes_marker_pub_;  // マクロ層ノードMarkerの配信
+    ros::Publisher macro_edges_marker_pub_;  // マクロ層エッジMarkerの配信
+    ros::Publisher macro_keyframe_count_marker_pub_;  // マクロ層キーフレーム枚数文字の配信
+    ros::Publisher exploration_goal_marker_pub_;  // 選択目標Markerの配信
+    ros::Publisher keyframe_marker_pub_;  // キーフレーム姿勢Markerの配信
+    ros::Publisher camera_edge_image_pub_;  // RViz用Canny二値エッジ画像の配信
+    ros::Publisher current_camera_pose_pub_;  // 現在カメラ姿勢の配信
+    ros::Publisher connectivity_recovery_direction_pub_;  // 低連結時の往復移動方向
+    ros::Timer odometry_watchdog_timer_;  // odometry途絶監視タイマー
+
+    Eigen::Vector3f current_camera_pos_;  // 現在のカメラ位置
+    Eigen::Quaternionf current_imu_orientation_ = Eigen::Quaternionf::Identity();  // 現在のIMU姿勢
+
+    struct PoseObservation {
+        Eigen::Vector3f position = Eigen::Vector3f::Zero();  // 観測位置
+        Eigen::Quaternionf orientation = Eigen::Quaternionf::Identity();  // 観測姿勢
+    };
+
+    struct KeyframePose {
+        ros::Time stamp;  // キーフレーム撮影時刻
+        PoseObservation pose;  // キーフレーム撮影姿勢
+        uint32_t tracked_feature_count = 0;  // Open-VINS有効追跡特徴点数
+    };
+
+    std::map<ros::Time, PoseObservation> odom_imu_poses_;  // 時刻別IMU姿勢履歴
+    std::vector<KeyframePose> keyframe_poses_;  // 登録済みキーフレーム姿勢
+    pcl::PointCloud<pcl::PointXYZ>::Ptr latest_slam_obstacles_{
+        new pcl::PointCloud<pcl::PointXYZ>()};  // 最新SLAM障害物点群
+    bool points_slam_received_ = false;  // SLAM障害物点群を受信済みか
+    Eigen::Vector3f latest_free_space_ray_direction_=
+        Eigen::Vector3f::Zero();  // 正面に最も近い安全な自由空間レイ方向
+    bool latest_free_space_ray_valid_=false;  // 復旧移動に使える安全レイがあるか
+    std::unordered_map<int, int> ray_feature_lifetime_;  // レイ用特徴点ID別連続追跡数
+    std::unordered_map<int, Eigen::Vector3f> ray_feature_previous_positions_;  // レイ用特徴点ID別前回位置
+    ros::Time latest_tracked_feature_count_stamp_;  // 最新追跡特徴点数の時刻
+    uint32_t latest_tracked_feature_count_ = 0;  // 最新Open-VINS有効追跡特徴点数
+    cv::Mat keyframe_image_;  // 直前キーフレーム画像
+    std::vector<cv::Point2f> keyframe_features_;  // 直前キーフレームの追跡点
+    PoseObservation imu_to_camera_;  // IMUからカメラへの外部変換
+    bool extrinsic_received_ = false;  // 外部変換を受信済みか
+    bool pose_received_ = false;  // 有効な自己姿勢を受信済みか
+    bool odometry_timed_out_ = false;  // odometry途絶中か
+    ros::Time last_odometry_received_at_;  // 最終odometry受信時刻
+    double odometry_timeout_ = 5.0;  // odometry途絶判定秒数
+    double odometry_watchdog_rate_ = 10.0;  // odometry監視周波数
+
+    GNG::GrowingNeuralGas<Eigen::Vector3f> gng_;  // メソ層GNG本体
+    struct MacroNode {
+        int64_t id = -1;  // 再利用しないマクロ層ノードID
+        uint64_t anchor_meso_id = 0;  // 位置追従対象のメソ層永続ID
+        Eigen::Vector3f position = Eigen::Vector3f::Zero();  // 代表位置
+        uint32_t assigned_meso_count = 0;  // 所属メソ層ノード数
+        uint32_t assigned_keyframe_count = 0;  // 管轄キーフレーム枚数
+        std::array<uint32_t,6> keyframe_yaw_bin_counts{};  // 60度別撮影枚数
+    };
+    struct MicroNode {
+        int64_t id = -1;  // 再利用しないmicro層ノードID
+        int64_t parent_macro_id = -1;  // 撮影区画を管理するmacro層ID
+        std::size_t yaw_bin = 0;  // macro内の60度撮影区画
+        PoseObservation pose;  // 区画を初めて観測したキーフレーム姿勢
+        uint32_t tracked_feature_count = 0;  // 記録時の有効追跡特徴点数
+        uint32_t visible_meso_node_count = 0;  // 撮影方向の視野内meso数
+    };
+    std::vector<MacroNode> macro_nodes_;  // マクロ層ノード列
+    std::vector<MicroNode> micro_nodes_;  // 初回観測撮影姿勢列
+    std::map<std::pair<int64_t,std::size_t>,int64_t>
+        micro_by_macro_yaw_bin_;  // macro・撮影区画別micro ID
+    std::set<std::pair<int64_t,int64_t>> macro_edges_;  // 距離条件による接続
+    std::unordered_map<uint64_t,int64_t> meso_to_macro_;  // メソ・マクロ所属対応
+    std::vector<int64_t> keyframe_to_macro_;  // キーフレーム・マクロ所属対応
+    std::unordered_set<uint64_t> macro_checked_meso_ids_;  // 追加判定済みメソID
+    int64_t next_macro_node_id_ = 1;  // 次に割り当てるマクロ層ID
+    int64_t next_micro_node_id_ = 1;  // 次に割り当てるmicro層ID
+    std::string map_state_file_ =
+        "/home/kazuki/kalibr_ws/graph_archive/gng_topological_map_state.txt";  // 地図保存先
+        // "/home/dev/Indoor_drone_slam/ubuntu/slam/third_party/tainaka_gng/gng_mapper/gng_topological_map_state.txt";  // 渡邉先生の環境でのパス
+    bool load_map_on_startup_ = true;  // 起動時に保存地図を復元するか
+    bool save_map_on_shutdown_ = true;  // Ctrl+C等の終了時に保存するか
+    bool save_map_on_completion_ = true;  // 全macro撮影完了時に保存するか
+    bool map_loaded_ = false;  // 保存地図を正常に復元済みか
+    bool completion_map_saved_ = false;  // 現在の完了状態を保存済みか
+    bool shutdown_map_save_attempted_ = false;  // 終了時保存を実行済みか
+    // Direct source-code settings (not ROS parameters).
+    int minimum_ray_feature_track_frames_ = 30;  // レイ生成に使う最低連続追跡フレーム数
+    float maximum_ray_feature_position_jump_ = 0.5f;  // レイ用特徴点の最大位置変化[m]
+    float minimum_feature_depth_ = 0.10f;  // 使用特徴点の最小奥行き[m]
+    float maximum_feature_depth_ = 15.0f;  // 使用特徴点の最大奥行き[m]
+    float free_space_feature_endpoint_clearance_ = 0.8f;  // 特徴点手前の非サンプリング距離[m]
+    float free_space_sampling_step_ = 0.2f;  // レイ上の等間隔サンプリング間隔[m]
+    float free_space_obstacle_clearance_ = 0.5f;  // 自由空間点の最小障害物距離[m]
+    float micro_max_nearest_meso_distance_ = 0.5f;  // micro候補と最近傍mesoの最大距離[m]
+    uint32_t minimum_micro_tracked_features_ = 30;  // micro記録に必要な追跡特徴点数
+    double micro_tracked_feature_max_age_ = 0.5;  // 画像と特徴点数の最大時刻差[s]
+    float micro_meso_view_half_angle_ = 0.523598776f;  // meso計数視野の半角[rad]
+    float micro_marker_length_ = 0.35f;  // micro撮影方向矢印の長さ[m]
+    float micro_marker_shaft_diameter_ = 0.05f;  // micro矢印軸の直径[m]
+    float micro_marker_head_diameter_ = 0.10f;  // micro矢印先端の直径[m]
+
+    // Free-space samples above or below this height in the global frame are
+    // discarded before they can be used by either GNG layer.
+    float minimum_free_space_world_z_ = 0.5f;  // 自由空間点の最低世界座標高度[m]
+    float max_free_space_world_z_ = 2.5f;  // 自由空間点の最高世界座標高度[m]
+    double keyframe_tracking_ratio_threshold_ = 0.90;  // キーフレーム化する追跡率閾値
+    float keyframe_max_tracking_error_ = 15.0f;  // Optical Flow最大許容誤差[pixel]
+    int keyframe_max_features_ = 400;  // 画像から検出する特徴点数上限
+    float keyframe_marker_length_ = 0.5f;  // キーフレーム三角形の長さ[m]
+    float keyframe_marker_width_ = 0.35f;  // キーフレーム三角形の幅[m]
+    double camera_edge_canny_low_threshold_ = 50.0;  // Canny下側閾値
+    double camera_edge_canny_high_threshold_ = 150.0;  // Canny上側閾値
+    int camera_edge_canny_aperture_size_ = 3;  // Canny Sobelカーネルサイズ
+    int meso_max_nodes_ = 300;  // メソ層GNGノード数上限
+    double meso_node_limit_expansion_ratio_ = 0.90;  // 上限を拡張する使用率
+    int meso_node_limit_increment_ = 100;  // 1回の上限拡張ノード数
+    int meso_node_insertion_period_ = 20;  // 標準GNGメソ層ノード追加周期
+    int meso_training_iterations_per_frame_ = 200;  // 1特徴点メッセージ当たりのメソ層学習回数
+    float meso_winner_learning_rate_ = 0.005f;  // メソ層第一勝者の学習率
+    float meso_neighbour_learning_rate_ = 0.0005f;  // メソ層隣接ノードの学習率
+    float meso_min_node_distance_ = 0.40f;  // 標準追加時のメソ層最小間隔[m]
+    float meso_node_merge_distance_ = 0.35f;  // メソ層ノード統合距離[m]
+    float meso_distant_sample_insert_distance_ = 0.60f;  // 遠隔サンプル即時追加距離[m]
+    float new_edge_obstacle_clearance_ = 0.5f;  // エッジ障害物判定距離[m]
+    int meso_edge_obstacle_detection_limit_ = 1;  // メソ層エッジ削除までの障害物検出回数
+    int meso_edge_clear_confirmation_limit_ = 5;  // 削除済みエッジ再許可までの安全確認回数
+    int meso_isolated_node_removal_confirmation_ = 10;  // 孤立ノード削除までの連続確認回数
+    double meso_small_component_ratio_ = 0.05;  // 削除対象とする連結成分の全メソ層ノード数比率
+    int meso_node_merge_confirmation_ = 10;  // 近接メソ層ノード統合までの連続確認回数
+    int meso_stable_observation_count_ = 20;  // メソ層ノード安定化開始観測数
+    int meso_fixed_observation_count_ = 100;  // メソ層ノードほぼ固定化観測数
+    float meso_stable_learning_scale_ = 0.5f;  // 安定メソ層ノードの学習率倍率
+    float meso_fixed_learning_scale_ = 0.05f;  // 十分観測済みメソ層ノードの学習率倍率
+    float macro_node_insertion_distance_ = 8.0f;  // マクロ層ノード追加間隔[m]
+    float macro_far_node_distance_ = 15.0f;  // 中点側にもマクロ層ノードを追加する距離[m]
+    float macro_node_merge_distance_ = 7.0f;  // マクロ層ノード統合距離（以下）[m]
+    uint32_t macro_covered_yaw_min_keyframes_ = 2;  // 撮影済みyaw区画とみなす最低枚数
+    double graph_node_count_log_period_ = 1.0;  // 各層ノード数のINFO出力周期[s]
+    double exploration_goal_update_timeout_ = 120.0;  // メソ層目標の最大保持時間[s]
+    double connectivity_recovery_min_reachable_ratio_ = 0.10;  // 通常探索に必要な到達可能メソ層ノード比率
+    double exploration_start_delay_ = 30.0;  // 探索処理開始までの待機時間[s]
+    ros::Time node_started_at_;  // Mapper起動時刻
+    int64_t selected_meso_goal_id_ = -1;  // 現在選択中のメソ層目標ID
+    int64_t selected_macro_goal_id_ = -1;  // 現在継続探索中のマクロ層ID
+    float selected_meso_goal_yaw_ = 0.0f;  // 現在目標の撮影yaw[rad]
+    ros::Time selected_meso_goal_since_;  // 現在目標を選択した時刻
+    int64_t reached_meso_goal_id_ = -1;  // Controllerから通知された到達目標ID
+    bool meso_goal_reached_pending_ = false;  // 目標更新待ちの到達通知があるか
+    std::vector<int64_t> planned_meso_path_ids_;  // Controllerが採用中のメソ層経路ID列
+
+    void reachedMesoGoalCallback(const std_msgs::Int64::ConstPtr& msg){
+        reached_meso_goal_id_ = msg->data;
+        meso_goal_reached_pending_ = true;
+    }
+
+    std::size_t activeMesoNodeCount() const {
+        return static_cast<std::size_t>(std::count_if(
+            gng_.nodes.begin(),gng_.nodes.end(),
+            [](const GNG::NeuronNode<Eigen::Vector3f>& node){
+                return node.id>=0;
+            }));
+    }
+
+    void expandMesoNodeLimitIfNeeded(){
+        const std::size_t active_count=activeMesoNodeCount();
+        const int current_limit=std::max(
+            START_NODE_NUM,gng_.maximumNodeCount());
+        const double threshold=std::max(0.0,
+            std::min(1.0,meso_node_limit_expansion_ratio_));
+        if(static_cast<double>(active_count)<=
+           threshold*static_cast<double>(current_limit)) return;
+        const int increment=std::max(1,meso_node_limit_increment_);
+        const int new_limit=current_limit+increment;
+        gng_.setMaximumNodeCount(new_limit);
+        meso_max_nodes_=new_limit;
+        ROS_INFO_STREAM("expanded meso node limit: " << current_limit
+            << " -> " << new_limit << " (active=" << active_count << ")");
+    }
+
+    void newMesoGoalRequestCallback(const std_msgs::Int64::ConstPtr& msg){
+        if(msg->data<0 || msg->data!=selected_meso_goal_id_) return;
+        // Use the existing target-replacement path without reporting a false
+        // vehicle arrival. The next graph update selects another meso node.
+        reached_meso_goal_id_ = msg->data;
+        meso_goal_reached_pending_ = true;
+        ROS_WARN_STREAM("controller could not generate a path to meso goal "
+            << msg->data << " for 10 seconds; selecting another goal");
+    }
+
+    void plannedMesoPathCallback(
+        const std_msgs::Int64MultiArray::ConstPtr& msg){
+        planned_meso_path_ids_ = msg->data;
+        std::vector<int64_t> frozen = planned_meso_path_ids_;
+        if(selected_meso_goal_id_ >= 0 &&
+           std::find(frozen.begin(), frozen.end(), selected_meso_goal_id_) ==
+               frozen.end()){
+            frozen.push_back(selected_meso_goal_id_);
+        }
+        gng_.setFrozenPersistentNodes(frozen);
+    }
+
+    bool isPlannedMesoPathEdge(uint64_t first,uint64_t second) const{
+        for(std::size_t i=1;i<planned_meso_path_ids_.size();++i){
+            const uint64_t previous=static_cast<uint64_t>(
+                planned_meso_path_ids_[i-1]);
+            const uint64_t current=static_cast<uint64_t>(
+                planned_meso_path_ids_[i]);
+            if((previous==first && current==second) ||
+               (previous==second && current==first)) return true;
+        }
+        return false;
+    }
+
+    void initializeMacroLayer(){
+        const GNG::NeuronNode<Eigen::Vector3f>* first_meso=nullptr;
+        for(const auto& node : gng_.nodes){
+            if(node.id<0) continue;
+            macro_checked_meso_ids_.insert(node.persistent_id);
+            if(first_meso==nullptr || node.id<first_meso->id)
+                first_meso=&node;
+        }
+        if(first_meso==nullptr) return;
+        MacroNode first_macro;
+        first_macro.id=next_macro_node_id_++;
+        first_macro.anchor_meso_id=first_meso->persistent_id;
+        first_macro.position=first_meso->weight;
+        macro_nodes_.push_back(first_macro);
+    }
+
+    void updateMacroLayer(){
+        std::vector<const GNG::NeuronNode<Eigen::Vector3f>*> active_meso;
+        std::unordered_map<uint64_t,
+            const GNG::NeuronNode<Eigen::Vector3f>*> meso_by_persistent_id;
+        for(const auto& node : gng_.nodes){
+            if(node.id<0) continue;
+            active_meso.push_back(&node);
+            meso_by_persistent_id.emplace(node.persistent_id,&node);
+        }
+        if(active_meso.empty()){
+            meso_to_macro_.clear();
+            keyframe_to_macro_.assign(keyframe_poses_.size(),-1);
+            macro_edges_.clear();
+            for(auto& macro : macro_nodes_){
+                macro.assigned_meso_count=0;
+                macro.assigned_keyframe_count=0;
+                macro.keyframe_yaw_bin_counts.fill(0);
+            }
+            return;
+        }
+        if(macro_nodes_.empty()) initializeMacroLayer();
+
+        // Follow the corresponding meso node. If it was deleted, attach the
+        // persistent macro node to the nearest remaining meso node instead.
+        for(auto& macro : macro_nodes_){
+            auto anchor=meso_by_persistent_id.find(macro.anchor_meso_id);
+            if(anchor==meso_by_persistent_id.end()){
+                const GNG::NeuronNode<Eigen::Vector3f>* nearest=nullptr;
+                float nearest_squared=std::numeric_limits<float>::infinity();
+                for(const auto* meso : active_meso){
+                    const float squared=
+                        (meso->weight-macro.position).squaredNorm();
+                    if(squared<nearest_squared){
+                        nearest_squared=squared;
+                        nearest=meso;
+                    }
+                }
+                macro.anchor_meso_id=nearest->persistent_id;
+                anchor=meso_by_persistent_id.find(macro.anchor_meso_id);
+            }
+            macro.position=anchor->second->weight;
+        }
+
+        // Only newly created meso nodes trigger macro insertion. A meso node
+        // at least 4 m from every macro creates a macro at its own position.
+        // At 8 m or farther, also create a relay macro at the meso node
+        // nearest the midpoint to the previously nearest macro.
+        const float insertion_distance=
+            std::max(macro_node_insertion_distance_,0.0f);
+        const float far_distance=std::max(
+            macro_far_node_distance_,insertion_distance);
+        const auto has_macro_anchor=[&](uint64_t meso_id){
+            return std::any_of(
+                macro_nodes_.begin(),macro_nodes_.end(),
+                [meso_id](const MacroNode& macro){
+                    return macro.anchor_meso_id==meso_id;
+                });
+        };
+        const auto add_macro=[&](
+            const GNG::NeuronNode<Eigen::Vector3f>* meso){
+            if(meso==nullptr || has_macro_anchor(meso->persistent_id))
+                return false;
+            MacroNode macro;
+            macro.id=next_macro_node_id_++;
+            macro.anchor_meso_id=meso->persistent_id;
+            macro.position=meso->weight;
+            macro_nodes_.push_back(macro);
+            macro_checked_meso_ids_.insert(meso->persistent_id);
+            return true;
+        };
+        for(const auto* meso : active_meso){
+            if(macro_checked_meso_ids_.count(meso->persistent_id)!=0) continue;
+            float nearest_distance=std::numeric_limits<float>::infinity();
+            const MacroNode* nearest_macro=nullptr;
+            for(const auto& macro : macro_nodes_){
+                const float distance=(meso->weight-macro.position).norm();
+                if(distance<nearest_distance){
+                    nearest_distance=distance;
+                    nearest_macro=&macro;
+                }
+            }
+            if(nearest_distance<insertion_distance){
+                macro_checked_meso_ids_.insert(meso->persistent_id);
+                continue;
+            }
+
+            // Save the midpoint before push_back potentially invalidates the
+            // pointer into macro_nodes_.
+            const Eigen::Vector3f midpoint=nearest_macro==nullptr
+                ? meso->weight
+                : 0.5f*(meso->weight+nearest_macro->position);
+            const bool needs_relay=nearest_distance>=far_distance;
+            add_macro(meso);
+
+            if(needs_relay){
+                const GNG::NeuronNode<Eigen::Vector3f>* midpoint_meso=nullptr;
+                float midpoint_distance_squared=
+                    std::numeric_limits<float>::infinity();
+                for(const auto* candidate : active_meso){
+                    const float squared=
+                        (candidate->weight-midpoint).squaredNorm();
+                    if(squared<midpoint_distance_squared){
+                        midpoint_distance_squared=squared;
+                        midpoint_meso=candidate;
+                    }
+                }
+                // Do not create two macros anchored to the same meso node.
+                add_macro(midpoint_meso);
+            }
+        }
+
+        // Merge the closest macro pair repeatedly while its separation is at
+        // most the configured threshold. The replacement receives a new
+        // persistent macro ID and is placed at the exact pair midpoint. It is
+        // then anchored to the nearest active meso node and directly follows
+        // that meso node from the next macro-layer update onward.
+        const float macro_merge_distance=
+            std::max(macro_node_merge_distance_,0.0f);
+        if(macro_merge_distance>0.0f){
+            while(macro_nodes_.size()>=2){
+                std::size_t first=macro_nodes_.size();
+                std::size_t second=macro_nodes_.size();
+                float closest=std::numeric_limits<float>::infinity();
+                for(std::size_t i=0;i<macro_nodes_.size();++i){
+                    for(std::size_t j=i+1;j<macro_nodes_.size();++j){
+                        const float distance=(macro_nodes_[i].position-
+                            macro_nodes_[j].position).norm();
+                        if(distance<=macro_merge_distance && distance<closest){
+                            closest=distance;
+                            first=i;
+                            second=j;
+                        }
+                    }
+                }
+                if(first>=macro_nodes_.size()) break;
+
+                const int64_t old_first_id=macro_nodes_[first].id;
+                const int64_t old_second_id=macro_nodes_[second].id;
+                const Eigen::Vector3f midpoint=0.5f*(
+                    macro_nodes_[first].position+
+                    macro_nodes_[second].position);
+                const GNG::NeuronNode<Eigen::Vector3f>* nearest_meso=nullptr;
+                float nearest_squared=std::numeric_limits<float>::infinity();
+                for(const auto* meso : active_meso){
+                    const float squared=(meso->weight-midpoint).squaredNorm();
+                    if(squared<nearest_squared){
+                        nearest_squared=squared;
+                        nearest_meso=meso;
+                    }
+                }
+
+                MacroNode merged;
+                merged.id=next_macro_node_id_++;
+                merged.anchor_meso_id=nearest_meso->persistent_id;
+                merged.position=midpoint;
+
+                macro_nodes_.erase(macro_nodes_.begin()+second);
+                macro_nodes_.erase(macro_nodes_.begin()+first);
+                macro_nodes_.push_back(merged);
+                for(auto& micro : micro_nodes_){
+                    if(micro.parent_macro_id==old_first_id ||
+                       micro.parent_macro_id==old_second_id)
+                        micro.parent_macro_id=merged.id;
+                }
+                normalizeMicroNodes();
+                if(selected_macro_goal_id_==old_first_id ||
+                   selected_macro_goal_id_==old_second_id)
+                    selected_macro_goal_id_=merged.id;
+            }
+        }
+
+        // Assign every meso node to its nearest macro node and count members.
+        meso_to_macro_.clear();
+        for(auto& macro : macro_nodes_) macro.assigned_meso_count=0;
+        for(const auto* meso : active_meso){
+            MacroNode* nearest=nullptr;
+            float nearest_squared=std::numeric_limits<float>::infinity();
+            for(auto& macro : macro_nodes_){
+                const float squared=
+                    (meso->weight-macro.position).squaredNorm();
+                if(squared<nearest_squared){
+                    nearest_squared=squared;
+                    nearest=&macro;
+                }
+            }
+            meso_to_macro_[meso->persistent_id]=nearest->id;
+            if(nearest->assigned_meso_count<
+               std::numeric_limits<uint32_t>::max())
+                ++nearest->assigned_meso_count;
+        }
+
+        updateMacroKeyframeAssignments();
+
+        // Macro edges have no age or deletion history. Every pair of macros
+        // represented in the same meso connected component is mutually
+        // reachable and therefore receives a macro edge, regardless of the
+        // distance between their representative positions.
+        macro_edges_.clear();
+        std::unordered_set<int> visited_meso_indices;
+        for(const auto& seed : gng_.nodes){
+            if(seed.id<0 || visited_meso_indices.count(seed.id)!=0) continue;
+            std::vector<int> pending(1,seed.id);
+            visited_meso_indices.insert(seed.id);
+            std::set<int64_t> component_macro_ids;
+            while(!pending.empty()){
+                const int current=pending.back();
+                pending.pop_back();
+                if(current<0 ||
+                   current>=static_cast<int>(gng_.nodes.size()) ||
+                   gng_.nodes[current].id<0) continue;
+                const auto parent=meso_to_macro_.find(
+                    gng_.nodes[current].persistent_id);
+                if(parent!=meso_to_macro_.end())
+                    component_macro_ids.insert(parent->second);
+                const auto neighbours=gng_.edges_per_node.find(current);
+                if(neighbours==gng_.edges_per_node.end()) continue;
+                for(const int neighbour : neighbours->second){
+                    if(neighbour<0 ||
+                       neighbour>=static_cast<int>(gng_.nodes.size()) ||
+                       gng_.nodes[neighbour].id<0) continue;
+                    if(visited_meso_indices.insert(neighbour).second)
+                        pending.push_back(neighbour);
+                }
+            }
+            for(auto first=component_macro_ids.begin();
+                first!=component_macro_ids.end();++first){
+                auto second=first;
+                ++second;
+                for(;second!=component_macro_ids.end();++second)
+                    macro_edges_.emplace(*first,*second);
+            }
+        }
+        saveMapIfExplorationComplete();
+    }
+
+    void updateMacroKeyframeAssignments(){
+        keyframe_to_macro_.assign(keyframe_poses_.size(),-1);
+        for(auto& macro : macro_nodes_){
+            macro.assigned_keyframe_count=0;
+            macro.keyframe_yaw_bin_counts.fill(0);
+        }
+        if(macro_nodes_.empty()) return;
+
+        std::vector<const GNG::NeuronNode<Eigen::Vector3f>*> active_meso;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0) active_meso.push_back(&node);
+        if(active_meso.empty()) return;
+
+        for(std::size_t index=0;index<keyframe_poses_.size();++index){
+            const auto& keyframe=keyframe_poses_[index];
+            const GNG::NeuronNode<Eigen::Vector3f>* nearest_meso=nullptr;
+            float nearest_squared=std::numeric_limits<float>::infinity();
+            for(const auto* meso : active_meso){
+                const float squared=
+                    (meso->weight-keyframe.pose.position).squaredNorm();
+                if(squared<nearest_squared){
+                    nearest_squared=squared;
+                    nearest_meso=meso;
+                }
+            }
+            const auto parent=meso_to_macro_.find(
+                nearest_meso->persistent_id);
+            if(parent==meso_to_macro_.end()) continue;
+            const float nearest_meso_distance=std::sqrt(nearest_squared);
+            keyframe_to_macro_[index]=parent->second;
+            for(auto& macro : macro_nodes_){
+                if(macro.id!=parent->second) continue;
+                if(macro.assigned_keyframe_count<
+                   std::numeric_limits<uint32_t>::max())
+                    ++macro.assigned_keyframe_count;
+                float viewing_yaw=0.0f;
+                if(cameraForwardYaw(keyframe.pose.orientation,viewing_yaw)){
+                    const float pi=3.14159265358979323846f;
+                    const float bin_width=pi/3.0f;
+                    int bin=static_cast<int>(std::floor(
+                        (viewing_yaw+pi)/bin_width));
+                    bin=std::max(0,std::min(5,bin));
+                    uint32_t& count=macro.keyframe_yaw_bin_counts[
+                        static_cast<std::size_t>(bin)];
+                    const std::pair<int64_t,std::size_t> micro_key(
+                        macro.id,static_cast<std::size_t>(bin));
+                    if(micro_by_macro_yaw_bin_.count(micro_key)==0 &&
+                       nearest_meso_distance<=
+                           micro_max_nearest_meso_distance_ &&
+                       keyframe.tracked_feature_count>=
+                           minimum_micro_tracked_features_){
+                        MicroNode micro;
+                        micro.id=next_micro_node_id_++;
+                        micro.parent_macro_id=macro.id;
+                        micro.yaw_bin=static_cast<std::size_t>(bin);
+                        micro.pose=keyframe.pose;
+                        micro.tracked_feature_count=
+                            keyframe.tracked_feature_count;
+                        micro.visible_meso_node_count=
+                            countVisibleMesoNodes(
+                                keyframe.pose.position,viewing_yaw,
+                                active_meso);
+                        micro_nodes_.push_back(micro);
+                        micro_by_macro_yaw_bin_[micro_key]=micro.id;
+                    }
+                    if(count<std::numeric_limits<uint32_t>::max()) ++count;
+                }
+                break;
+            }
+        }
+    }
+
+    static bool cameraForwardYaw(const Eigen::Quaternionf& orientation,
+                                 float& yaw){
+        // The camera optical axis is local +Z. Its global XY projection gives
+        // the horizontal shooting direction used by the six yaw bins.
+        const Eigen::Vector3f forward=
+            orientation*Eigen::Vector3f::UnitZ();
+        if(std::hypot(forward.x(),forward.y())<1.0e-4f) return false;
+        yaw=std::atan2(forward.y(),forward.x());
+        return true;
+    }
+
+    uint32_t countVisibleMesoNodes(
+        const Eigen::Vector3f& position,float viewing_yaw,
+        const std::vector<const GNG::NeuronNode<Eigen::Vector3f>*>& nodes)
+        const {
+        uint32_t count=0;
+        for(const auto* node : nodes){
+            const Eigen::Vector3f offset=node->weight-position;
+            const float horizontal_distance=std::hypot(
+                offset.x(),offset.y());
+            if(horizontal_distance<1.0e-4f) continue;
+            const float node_yaw=std::atan2(offset.y(),offset.x());
+            const float yaw_error=std::atan2(
+                std::sin(node_yaw-viewing_yaw),
+                std::cos(node_yaw-viewing_yaw));
+            if(std::fabs(yaw_error)>micro_meso_view_half_angle_) continue;
+            if(count<std::numeric_limits<uint32_t>::max()) ++count;
+        }
+        return count;
+    }
+
+    void normalizeMicroNodes(){
+        std::map<std::pair<int64_t,std::size_t>,int64_t> first_ids;
+        micro_nodes_.erase(std::remove_if(
+            micro_nodes_.begin(),micro_nodes_.end(),
+            [&first_ids](const MicroNode& micro){
+                const std::pair<int64_t,std::size_t> key(
+                    micro.parent_macro_id,micro.yaw_bin);
+                const auto found=first_ids.find(key);
+                if(found==first_ids.end()){
+                    first_ids[key]=micro.id;
+                    return false;
+                }
+                if(micro.id<found->second){
+                    found->second=micro.id;
+                    return false;
+                }
+                return true;
+            }),micro_nodes_.end());
+        // If a later vector element had an older ID, remove the superseded
+        // element as a second pass and rebuild the lookup table.
+        micro_nodes_.erase(std::remove_if(
+            micro_nodes_.begin(),micro_nodes_.end(),
+            [&first_ids](const MicroNode& micro){
+                return first_ids[std::make_pair(
+                    micro.parent_macro_id,micro.yaw_bin)]!=micro.id;
+            }),micro_nodes_.end());
+        micro_by_macro_yaw_bin_.clear();
+        for(const auto& micro : micro_nodes_)
+            micro_by_macro_yaw_bin_[std::make_pair(
+                micro.parent_macro_id,micro.yaw_bin)]=micro.id;
+    }
+
+    using PersistentEdge = std::pair<uint64_t, uint64_t>;
+    struct MesoEdgeObstacleState {
+        uint32_t consecutive_detections = 0;
+        uint32_t consecutive_clear = 0;
+        bool blocked = false;
+    };
+    std::map<PersistentEdge, MesoEdgeObstacleState> meso_edge_obstacle_states_;
+    std::unordered_map<uint64_t, uint32_t> meso_isolated_node_counts_;
+    std::map<PersistentEdge, uint32_t> meso_node_merge_counts_;
+
+    std::set<PersistentEdge> mesoPersistentEdges() const {
+        std::set<PersistentEdge> result;
+        for(const auto& item : gng_.edges_per_node){
+            const int from=item.first;
+            if(from<0 || from>=static_cast<int>(gng_.nodes.size()) ||
+               gng_.nodes[from].id<0) continue;
+            for(const int to : item.second){
+                if(to<0 || to>=static_cast<int>(gng_.nodes.size()) ||
+                   gng_.nodes[to].id<0) continue;
+                const uint64_t first=std::min(
+                    gng_.nodes[from].persistent_id,gng_.nodes[to].persistent_id);
+                const uint64_t second=std::max(
+                    gng_.nodes[from].persistent_id,gng_.nodes[to].persistent_id);
+                result.emplace(first,second);
+            }
+        }
+        return result;
+    }
+
+    static bool ensureDirectoryExists(const std::string& directory){
+        if(directory.empty() || directory=="/") return true;
+        struct stat status;
+        if(::stat(directory.c_str(),&status)==0)
+            return S_ISDIR(status.st_mode);
+        if(errno!=ENOENT) return false;
+
+        const std::size_t separator=directory.find_last_of('/');
+        if(separator!=std::string::npos && separator>0 &&
+           !ensureDirectoryExists(directory.substr(0,separator)))
+            return false;
+        if(::mkdir(directory.c_str(),0755)==0 || errno==EEXIST) return true;
+        return false;
+    }
+
+    bool ensureMapStateDirectory() const {
+        const std::size_t separator=map_state_file_.find_last_of('/');
+        if(separator==std::string::npos) return true;
+        const std::string directory=separator==0
+            ?std::string("/"):map_state_file_.substr(0,separator);
+        if(ensureDirectoryExists(directory)) return true;
+        ROS_ERROR_STREAM("failed to create map state directory: "
+            << directory << " (" << std::strerror(errno) << ")");
+        return false;
+    }
+
+    void saveMapOnShutdown(){
+        if(shutdown_map_save_attempted_ || !save_map_on_shutdown_) return;
+        shutdown_map_save_attempted_=true;
+        std::cerr << "[gng_mapper] shutdown detected; saving topological map to "
+                  << map_state_file_ << std::endl;
+        if(!saveMapState("node shutdown")){
+            std::cerr << "[gng_mapper] ERROR: topological map was not saved: "
+                      << map_state_file_ << std::endl;
+            ROS_ERROR_STREAM("topological map was not saved during shutdown: "
+                << map_state_file_);
+        }else{
+            std::cerr << "[gng_mapper] saved reusable topological map "
+                      << "(node shutdown) to " << map_state_file_ << std::endl;
+        }
+    }
+
+    bool saveMapState(const std::string& reason){
+        std::vector<const GNG::NeuronNode<Eigen::Vector3f>*> active_nodes;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0) active_nodes.push_back(&node);
+        if(active_nodes.empty()){
+            ROS_WARN_STREAM("topological map save skipped because no active "
+                "meso nodes exist: " << map_state_file_);
+            return false;
+        }
+        if(!ensureMapStateDirectory()) return false;
+
+        const std::string temporary=map_state_file_+".tmp";
+        std::ofstream output(temporary.c_str(),std::ios::trunc);
+        if(!output){
+            ROS_ERROR_STREAM("failed to open map state file for writing: "
+                << temporary);
+            return false;
+        }
+        output << std::setprecision(17);
+        output << "GNG_MAPPER_MAP_V3\n";
+        output << "MESO_LIMIT " << gng_.maximumNodeCount() << "\n";
+        output << "MESO_LEARNING " << gng_.n_learning << "\n";
+        output << "MESO_NODES " << active_nodes.size() << "\n";
+        for(const auto* node : active_nodes){
+            output << node->persistent_id << ' '
+                << node->weight.x() << ' ' << node->weight.y() << ' '
+                << node->weight.z() << ' ' << node->error << ' '
+                << node->observation_count << "\n";
+        }
+        const auto meso_edges=mesoPersistentEdges();
+        output << "MESO_EDGES " << meso_edges.size() << "\n";
+        for(const auto& edge : meso_edges)
+            output << edge.first << ' ' << edge.second << "\n";
+
+        output << "MACRO_NODES " << macro_nodes_.size() << "\n";
+        for(const auto& macro : macro_nodes_)
+            output << macro.id << ' ' << macro.anchor_meso_id << ' '
+                << macro.position.x() << ' ' << macro.position.y() << ' '
+                << macro.position.z() << "\n";
+        output << "NEXT_MACRO_ID " << next_macro_node_id_ << "\n";
+        output << "MACRO_EDGES " << macro_edges_.size() << "\n";
+        for(const auto& edge : macro_edges_)
+            output << edge.first << ' ' << edge.second << "\n";
+        output << "MACRO_CHECKED_MESO " << macro_checked_meso_ids_.size()
+               << "\n";
+        for(const uint64_t id : macro_checked_meso_ids_) output << id << "\n";
+        output << "MESO_TO_MACRO " << meso_to_macro_.size() << "\n";
+        for(const auto& item : meso_to_macro_)
+            output << item.first << ' ' << item.second << "\n";
+
+        output << "EDGE_STATES " << meso_edge_obstacle_states_.size()
+               << "\n";
+        for(const auto& item : meso_edge_obstacle_states_)
+            output << item.first.first << ' ' << item.first.second << ' '
+                << item.second.consecutive_detections << ' '
+                << item.second.consecutive_clear << ' '
+                << (item.second.blocked?1:0) << "\n";
+        output << "ISOLATED_COUNTS " << meso_isolated_node_counts_.size()
+               << "\n";
+        for(const auto& item : meso_isolated_node_counts_)
+            output << item.first << ' ' << item.second << "\n";
+        output << "MERGE_COUNTS " << meso_node_merge_counts_.size() << "\n";
+        for(const auto& item : meso_node_merge_counts_)
+            output << item.first.first << ' ' << item.first.second << ' '
+                << item.second << "\n";
+
+        output << "MICRO_NODES " << micro_nodes_.size() << "\n";
+        for(const auto& micro : micro_nodes_)
+            output << micro.id << ' ' << micro.parent_macro_id << ' '
+                << micro.yaw_bin << ' '
+                << micro.pose.position.x() << ' '
+                << micro.pose.position.y() << ' '
+                << micro.pose.position.z() << ' '
+                << micro.pose.orientation.x() << ' '
+                << micro.pose.orientation.y() << ' '
+                << micro.pose.orientation.z() << ' '
+                << micro.pose.orientation.w() << ' '
+                << micro.tracked_feature_count << ' '
+                << micro.visible_meso_node_count << "\n";
+        output << "NEXT_MICRO_ID " << next_micro_node_id_ << "\n";
+        output << "MICRO_EDGES 0\nEND\n";
+        output.flush();
+        if(!output){
+            ROS_ERROR_STREAM("failed while writing map state file: "
+                << temporary);
+            return false;
+        }
+        output.close();
+        if(std::rename(temporary.c_str(),map_state_file_.c_str())!=0){
+            ROS_ERROR_STREAM("failed to replace map state file: "
+                << map_state_file_ << " (" << std::strerror(errno) << ")");
+            return false;
+        }
+        ROS_INFO_STREAM("saved reusable topological map (" << reason << ") to "
+            << map_state_file_ << ": meso=" << active_nodes.size()
+            << ", macro=" << macro_nodes_.size()
+            << ", micro=" << micro_nodes_.size()
+            << ", keyframe counts intentionally reset on reload");
+        return true;
+    }
+
+    bool loadMapState(){
+        std::ifstream input(map_state_file_.c_str());
+        if(!input) return false;
+        ROS_INFO_STREAM("topological map file found; validating and loading: "
+            << map_state_file_);
+        const auto expect=[&](const char* expected){
+            std::string token;
+            return static_cast<bool>(input>>token) && token==expected;
+        };
+        std::string header;
+        if(!(input>>header) ||
+           (header!="GNG_MAPPER_MAP_V1" && header!="GNG_MAPPER_MAP_V2" &&
+            header!="GNG_MAPPER_MAP_V3")){
+            ROS_ERROR_STREAM("unsupported map state format: "
+                << map_state_file_);
+            return false;
+        }
+
+        int restored_limit=0;
+        int restored_learning=0;
+        std::size_t count=0;
+        if(!expect("MESO_LIMIT") || !(input>>restored_limit) ||
+           !expect("MESO_LEARNING") || !(input>>restored_learning) ||
+           !expect("MESO_NODES") || !(input>>count)) return false;
+        std::vector<GNG::NeuronNode<Eigen::Vector3f>> restored_nodes;
+        restored_nodes.reserve(count);
+        for(std::size_t i=0;i<count;++i){
+            GNG::NeuronNode<Eigen::Vector3f> node;
+            float x=0.0f,y=0.0f,z=0.0f;
+            if(!(input>>node.persistent_id>>x>>y>>z>>node.error
+                 >>node.observation_count)) return false;
+            node.weight=Eigen::Vector3f(x,y,z);
+            restored_nodes.push_back(node);
+        }
+        if(!expect("MESO_EDGES") || !(input>>count)) return false;
+        std::vector<PersistentEdge> restored_meso_edges(count);
+        for(auto& edge : restored_meso_edges)
+            if(!(input>>edge.first>>edge.second)) return false;
+
+        if(!expect("MACRO_NODES") || !(input>>count)) return false;
+        std::vector<MacroNode> restored_macros;
+        restored_macros.reserve(count);
+        for(std::size_t i=0;i<count;++i){
+            MacroNode macro;
+            float x=0.0f,y=0.0f,z=0.0f;
+            if(!(input>>macro.id>>macro.anchor_meso_id>>x>>y>>z)) return false;
+            macro.position=Eigen::Vector3f(x,y,z);
+            macro.assigned_meso_count=0;
+            macro.assigned_keyframe_count=0;
+            macro.keyframe_yaw_bin_counts.fill(0);
+            restored_macros.push_back(macro);
+        }
+        int64_t restored_next_macro_id=1;
+        if(!expect("NEXT_MACRO_ID") || !(input>>restored_next_macro_id) ||
+           !expect("MACRO_EDGES") || !(input>>count)) return false;
+        std::set<std::pair<int64_t,int64_t>> restored_macro_edges;
+        for(std::size_t i=0;i<count;++i){
+            std::pair<int64_t,int64_t> edge;
+            if(!(input>>edge.first>>edge.second)) return false;
+            restored_macro_edges.insert(edge);
+        }
+        if(!expect("MACRO_CHECKED_MESO") || !(input>>count)) return false;
+        std::unordered_set<uint64_t> restored_checked;
+        for(std::size_t i=0;i<count;++i){
+            uint64_t id=0;
+            if(!(input>>id)) return false;
+            restored_checked.insert(id);
+        }
+        if(!expect("MESO_TO_MACRO") || !(input>>count)) return false;
+        std::unordered_map<uint64_t,int64_t> restored_parents;
+        for(std::size_t i=0;i<count;++i){
+            uint64_t meso_id=0;
+            int64_t macro_id=-1;
+            if(!(input>>meso_id>>macro_id)) return false;
+            restored_parents[meso_id]=macro_id;
+        }
+
+        if(!expect("EDGE_STATES") || !(input>>count)) return false;
+        std::map<PersistentEdge,MesoEdgeObstacleState> restored_edge_states;
+        for(std::size_t i=0;i<count;++i){
+            PersistentEdge edge;
+            MesoEdgeObstacleState state;
+            int blocked=0;
+            if(!(input>>edge.first>>edge.second>>state.consecutive_detections
+                 >>state.consecutive_clear>>blocked)) return false;
+            state.blocked=blocked!=0;
+            restored_edge_states[edge]=state;
+        }
+        if(!expect("ISOLATED_COUNTS") || !(input>>count)) return false;
+        std::unordered_map<uint64_t,uint32_t> restored_isolated;
+        for(std::size_t i=0;i<count;++i){
+            uint64_t id=0;
+            uint32_t value=0;
+            if(!(input>>id>>value)) return false;
+            restored_isolated[id]=value;
+        }
+        if(!expect("MERGE_COUNTS") || !(input>>count)) return false;
+        std::map<PersistentEdge,uint32_t> restored_merge;
+        for(std::size_t i=0;i<count;++i){
+            PersistentEdge edge;
+            uint32_t value=0;
+            if(!(input>>edge.first>>edge.second>>value)) return false;
+            restored_merge[edge]=value;
+        }
+        std::size_t micro_count=0,micro_edges=0;
+        if(!expect("MICRO_NODES") || !(input>>micro_count)) return false;
+        std::vector<MicroNode> restored_micros;
+        restored_micros.reserve(micro_count);
+        for(std::size_t i=0;i<micro_count;++i){
+            MicroNode micro;
+            float px=0.0f,py=0.0f,pz=0.0f;
+            float qx=0.0f,qy=0.0f,qz=0.0f,qw=1.0f;
+            if(!(input>>micro.id>>micro.parent_macro_id>>micro.yaw_bin
+                 >>px>>py>>pz>>qx>>qy>>qz>>qw)) return false;
+            if(header=="GNG_MAPPER_MAP_V3" &&
+               !(input>>micro.tracked_feature_count
+                      >>micro.visible_meso_node_count)) return false;
+            if(micro.yaw_bin>=6) return false;
+            micro.pose.position=Eigen::Vector3f(px,py,pz);
+            micro.pose.orientation=Eigen::Quaternionf(qw,qx,qy,qz);
+            if(micro.pose.orientation.norm()<1.0e-6f)
+                micro.pose.orientation=Eigen::Quaternionf::Identity();
+            else micro.pose.orientation.normalize();
+            restored_micros.push_back(micro);
+        }
+        int64_t restored_next_micro_id=1;
+        if(header=="GNG_MAPPER_MAP_V2" ||
+           header=="GNG_MAPPER_MAP_V3"){
+            if(!expect("NEXT_MICRO_ID") ||
+               !(input>>restored_next_micro_id)) return false;
+        }else if(micro_count!=0){
+            return false;
+        }
+        if(!expect("MICRO_EDGES") || !(input>>micro_edges) || micro_edges!=0 ||
+           !expect("END")) return false;
+
+        meso_max_nodes_=std::max(START_NODE_NUM,restored_limit);
+        gng_.setMaximumNodeCount(meso_max_nodes_);
+        if(!gng_.restoreState(
+               restored_nodes,restored_meso_edges,restored_learning)) return false;
+        macro_nodes_.swap(restored_macros);
+        macro_edges_.swap(restored_macro_edges);
+        macro_checked_meso_ids_.swap(restored_checked);
+        meso_to_macro_.swap(restored_parents);
+        meso_edge_obstacle_states_.swap(restored_edge_states);
+        meso_isolated_node_counts_.swap(restored_isolated);
+        meso_node_merge_counts_.swap(restored_merge);
+        next_macro_node_id_=std::max<int64_t>(1,restored_next_macro_id);
+        micro_nodes_.swap(restored_micros);
+        next_micro_node_id_=std::max<int64_t>(1,restored_next_micro_id);
+        normalizeMicroNodes();
+
+        for(auto& macro : macro_nodes_) macro.assigned_meso_count=0;
+        for(const auto& parent : meso_to_macro_){
+            for(auto& macro : macro_nodes_){
+                if(macro.id!=parent.second) continue;
+                if(macro.assigned_meso_count<
+                   std::numeric_limits<uint32_t>::max())
+                    ++macro.assigned_meso_count;
+                break;
+            }
+        }
+
+        // Exploration observations belong to the new flight and are always
+        // reset even though the learned topology and GNG state are reused.
+        keyframe_poses_.clear();
+        keyframe_to_macro_.clear();
+        keyframe_image_.release();
+        keyframe_features_.clear();
+        for(auto& macro : macro_nodes_){
+            macro.assigned_keyframe_count=0;
+            macro.keyframe_yaw_bin_counts.fill(0);
+        }
+        selected_meso_goal_id_=-1;
+        selected_macro_goal_id_=-1;
+        selected_meso_goal_yaw_=0.0f;
+        reached_meso_goal_id_=-1;
+        meso_goal_reached_pending_=false;
+        planned_meso_path_ids_.clear();
+        gng_.setFrozenPersistentNodes({});
+        map_loaded_=true;
+        ROS_INFO_STREAM("loaded reusable topological map from "
+            << map_state_file_ << ": meso=" << restored_nodes.size()
+            << ", macro=" << macro_nodes_.size()
+            << ", micro=" << micro_nodes_.size()
+            << ", keyframe counts reset to zero");
+        return true;
+    }
+
+    void saveMapIfExplorationComplete(){
+        if(!save_map_on_completion_ || macro_nodes_.empty()) return;
+        bool complete=true;
+        for(const auto& macro : macro_nodes_){
+            for(const uint32_t count : macro.keyframe_yaw_bin_counts){
+                if(count<macro_covered_yaw_min_keyframes_){
+                    complete=false;
+                    break;
+                }
+            }
+            if(!complete) break;
+        }
+        if(!complete){
+            completion_map_saved_=false;
+            return;
+        }
+        if(!completion_map_saved_){
+            completion_map_saved_=saveMapState("exploration complete");
+        }
+    }
+
+    void updateMesoEdgeObstacleDetections(
+        const pcl::PointCloud<pcl::PointXYZ>& obstacles){
+        const float clearance=std::max(new_edge_obstacle_clearance_,0.0f);
+        const float clearance_squared=clearance*clearance;
+        const uint32_t detection_limit=static_cast<uint32_t>(
+            std::max(meso_edge_obstacle_detection_limit_,1));
+        const uint32_t clear_limit=static_cast<uint32_t>(
+            std::max(meso_edge_clear_confirmation_limit_,1));
+        std::vector<std::pair<int,int>> edges_to_remove;
+        for(const auto& item : gng_.edges_per_node){
+            const int from=item.first;
+            if(from<0 || from>=static_cast<int>(gng_.nodes.size()) ||
+               gng_.nodes[from].id<0) continue;
+            for(const int to : item.second){
+                if(to<=from || to<0 ||
+                   to>=static_cast<int>(gng_.nodes.size()) ||
+                   gng_.nodes[to].id<0) continue;
+                const PersistentEdge persistent(
+                    std::min(gng_.nodes[from].persistent_id,
+                             gng_.nodes[to].persistent_id),
+                    std::max(gng_.nodes[from].persistent_id,
+                             gng_.nodes[to].persistent_id));
+
+                // Controllerが現在追従している経路エッジは、経路が解除・
+                // 更新されるまで障害物判定によって切断しない。
+                if(isPlannedMesoPathEdge(persistent.first,
+                                         persistent.second)){
+                    meso_edge_obstacle_states_.erase(persistent);
+                    continue;
+                }
+
+                const Eigen::Vector3f start=gng_.nodes[from].weight;
+                const Eigen::Vector3f end=gng_.nodes[to].weight;
+                const Eigen::Vector3f segment=end-start;
+                const float length_squared=segment.squaredNorm();
+                bool unsafe=false;
+                for(const auto& obstacle : obstacles.points){
+                    const Eigen::Vector3f point(
+                        obstacle.x,obstacle.y,obstacle.z);
+                    float ratio=0.0f;
+                    if(length_squared>1e-12f){
+                        ratio=(point-start).dot(segment)/length_squared;
+                        ratio=std::max(0.0f,std::min(1.0f,ratio));
+                    }
+                    const Eigen::Vector3f closest=start+ratio*segment;
+                    if((point-closest).squaredNorm()<=clearance_squared){
+                        unsafe=true;
+                        break;
+                    }
+                }
+                MesoEdgeObstacleState& state=
+                    meso_edge_obstacle_states_[persistent];
+                if(unsafe){
+                    state.consecutive_clear=0;
+                    if(state.consecutive_detections<detection_limit)
+                        ++state.consecutive_detections;
+                    if(state.consecutive_detections>=detection_limit)
+                        state.blocked=true;
+                }else{
+                    state.consecutive_detections=0;
+                    if(state.blocked){
+                        if(state.consecutive_clear<clear_limit)
+                            ++state.consecutive_clear;
+                        if(state.consecutive_clear>=clear_limit){
+                            state.blocked=false;
+                            state.consecutive_clear=0;
+                        }
+                    }else{
+                        state.consecutive_clear=0;
+                    }
+                }
+                if(state.blocked) edges_to_remove.emplace_back(from,to);
+            }
+        }
+        for(const auto& edge : edges_to_remove)
+            gng_.removeEdge(edge.first,edge.second);
+
+        std::unordered_set<uint64_t> active_node_ids;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0) active_node_ids.insert(node.persistent_id);
+        // Keep the state after removing an edge. If GNG recreates it on the
+        // next update, it remains blocked until several clear observations
+        // have confirmed that the segment is safe again.
+        for(auto it=meso_edge_obstacle_states_.begin();
+            it!=meso_edge_obstacle_states_.end();){
+            if(active_node_ids.count(it->first.first)==0 ||
+               active_node_ids.count(it->first.second)==0)
+                it=meso_edge_obstacle_states_.erase(it);
+            else ++it;
+        }
+    }
+
+    int removePersistentlyIsolatedMesoNodes(){
+        const uint32_t confirmation=static_cast<uint32_t>(
+            std::max(meso_isolated_node_removal_confirmation_,1));
+        std::vector<int> nodes_to_remove;
+        std::unordered_set<uint64_t> active_ids;
+        for(const auto& node : gng_.nodes){
+            if(node.id<0) continue;
+            active_ids.insert(node.persistent_id);
+            const auto neighbours=gng_.edges_per_node.find(node.id);
+            const bool isolated=neighbours==gng_.edges_per_node.end() ||
+                neighbours->second.empty();
+            if(!isolated || gng_.isFrozenNode(node.id)){
+                meso_isolated_node_counts_.erase(node.persistent_id);
+                continue;
+            }
+            uint32_t& count=meso_isolated_node_counts_[node.persistent_id];
+            if(count<confirmation) ++count;
+            if(count>=confirmation) nodes_to_remove.push_back(node.id);
+        }
+        for(const int node_id : nodes_to_remove) gng_.removeNode(node_id);
+        for(auto it=meso_isolated_node_counts_.begin();
+            it!=meso_isolated_node_counts_.end();){
+            if(active_ids.count(it->first)==0)
+                it=meso_isolated_node_counts_.erase(it);
+            else ++it;
+        }
+        return static_cast<int>(nodes_to_remove.size());
+    }
+
+    int retainCurrentMesoConnectedComponent(
+        const Eigen::Vector3f& current_position){
+        int nearest_node_id=-1;
+        float nearest_squared_distance=
+            std::numeric_limits<float>::infinity();
+        for(const auto& node : gng_.nodes){
+            if(node.id<0) continue;
+            const float squared_distance=
+                (node.weight-current_position).squaredNorm();
+            if(squared_distance<nearest_squared_distance){
+                nearest_squared_distance=squared_distance;
+                nearest_node_id=node.id;
+            }
+        }
+        if(nearest_node_id<0) return 0;
+
+        // Treat each connected component of the current meso graph as one
+        // cluster, and retain only the component nearest to the vehicle.
+        std::unordered_set<int> retained_node_ids;
+        std::vector<int> pending_node_ids(1,nearest_node_id);
+        retained_node_ids.insert(nearest_node_id);
+        while(!pending_node_ids.empty()){
+            const int node_id=pending_node_ids.back();
+            pending_node_ids.pop_back();
+            const auto neighbours=gng_.edges_per_node.find(node_id);
+            if(neighbours==gng_.edges_per_node.end()) continue;
+            for(const int neighbour_id : neighbours->second){
+                if(neighbour_id<0 ||
+                   neighbour_id>=static_cast<int>(gng_.nodes.size()) ||
+                   gng_.nodes[neighbour_id].id<0) continue;
+                if(retained_node_ids.insert(neighbour_id).second)
+                    pending_node_ids.push_back(neighbour_id);
+            }
+        }
+
+        std::vector<int> nodes_to_remove;
+        for(const auto& node : gng_.nodes){
+            if(node.id>=0 && retained_node_ids.count(node.id)==0)
+                nodes_to_remove.push_back(node.id);
+        }
+        for(const int node_id : nodes_to_remove) gng_.removeNode(node_id);
+
+        // Remove history associated with deleted persistent node IDs as well.
+        std::unordered_set<uint64_t> active_persistent_ids;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0)
+                active_persistent_ids.insert(node.persistent_id);
+        for(auto it=meso_isolated_node_counts_.begin();
+            it!=meso_isolated_node_counts_.end();){
+            if(active_persistent_ids.count(it->first)==0)
+                it=meso_isolated_node_counts_.erase(it);
+            else ++it;
+        }
+        for(auto it=meso_edge_obstacle_states_.begin();
+            it!=meso_edge_obstacle_states_.end();){
+            if(active_persistent_ids.count(it->first.first)==0 ||
+               active_persistent_ids.count(it->first.second)==0)
+                it=meso_edge_obstacle_states_.erase(it);
+            else ++it;
+        }
+        for(auto it=meso_node_merge_counts_.begin();
+            it!=meso_node_merge_counts_.end();){
+            if(active_persistent_ids.count(it->first.first)==0 ||
+               active_persistent_ids.count(it->first.second)==0)
+                it=meso_node_merge_counts_.erase(it);
+            else ++it;
+        }
+        return static_cast<int>(nodes_to_remove.size());
+    }
+
+    int removeSmallMesoConnectedComponents(){
+        std::size_t active_node_count=0;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0) ++active_node_count;
+        const double component_size_threshold=
+            static_cast<double>(active_node_count)*
+            std::max(0.0,meso_small_component_ratio_);
+        if(component_size_threshold<=0.0) return 0;
+
+        std::unordered_set<int> visited;
+        std::vector<int> nodes_to_remove;
+        for(const auto& seed : gng_.nodes){
+            if(seed.id<0 || visited.count(seed.id)!=0) continue;
+            std::vector<int> component;
+            std::vector<int> pending(1,seed.id);
+            visited.insert(seed.id);
+            while(!pending.empty()){
+                const int node_id=pending.back();
+                pending.pop_back();
+                component.push_back(node_id);
+                const auto neighbours=gng_.edges_per_node.find(node_id);
+                if(neighbours==gng_.edges_per_node.end()) continue;
+                for(const int neighbour_id : neighbours->second){
+                    if(neighbour_id<0 ||
+                       neighbour_id>=static_cast<int>(gng_.nodes.size()) ||
+                       gng_.nodes[neighbour_id].id<0) continue;
+                    if(visited.insert(neighbour_id).second)
+                        pending.push_back(neighbour_id);
+                }
+            }
+            bool contains_frozen_node=false;
+            for(const int node_id : component){
+                if(gng_.isFrozenNode(node_id)){
+                    contains_frozen_node=true;
+                    break;
+                }
+            }
+            if(!contains_frozen_node &&
+               static_cast<double>(component.size())<component_size_threshold)
+                nodes_to_remove.insert(
+                    nodes_to_remove.end(),component.begin(),component.end());
+        }
+        for(const int node_id : nodes_to_remove) gng_.removeNode(node_id);
+
+        std::unordered_set<uint64_t> active_persistent_ids;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0)
+                active_persistent_ids.insert(node.persistent_id);
+        for(auto it=meso_isolated_node_counts_.begin();
+            it!=meso_isolated_node_counts_.end();){
+            if(active_persistent_ids.count(it->first)==0)
+                it=meso_isolated_node_counts_.erase(it);
+            else ++it;
+        }
+        for(auto it=meso_edge_obstacle_states_.begin();
+            it!=meso_edge_obstacle_states_.end();){
+            if(active_persistent_ids.count(it->first.first)==0 ||
+               active_persistent_ids.count(it->first.second)==0)
+                it=meso_edge_obstacle_states_.erase(it);
+            else ++it;
+        }
+        for(auto it=meso_node_merge_counts_.begin();
+            it!=meso_node_merge_counts_.end();){
+            if(active_persistent_ids.count(it->first.first)==0 ||
+               active_persistent_ids.count(it->first.second)==0)
+                it=meso_node_merge_counts_.erase(it);
+            else ++it;
+        }
+        return static_cast<int>(nodes_to_remove.size());
+    }
+
+    int mergeCloseMesoNodes() {
+        const float threshold = std::max(meso_node_merge_distance_, 0.0f);
+        if (threshold <= 0.0f) return 0;
+        const uint32_t confirmation=static_cast<uint32_t>(
+            std::max(meso_node_merge_confirmation_,1));
+        std::vector<int> active_ids;
+        for(const auto& node : gng_.nodes)
+            if(node.id>=0) active_ids.push_back(node.id);
+        std::set<PersistentEdge> close_pairs;
+        int closest_first=-1;
+        int closest_second=-1;
+        float closest_distance=std::numeric_limits<float>::infinity();
+        for(std::size_t i=0;i<active_ids.size();++i){
+            for(std::size_t j=i+1;j<active_ids.size();++j){
+                if(gng_.isFrozenNode(active_ids[i]) ||
+                   gng_.isFrozenNode(active_ids[j])) continue;
+                const float distance=(gng_.nodes[active_ids[i]].weight-
+                    gng_.nodes[active_ids[j]].weight).norm();
+                if(distance>threshold) continue;
+                const PersistentEdge pair(
+                    std::min(gng_.nodes[active_ids[i]].persistent_id,
+                             gng_.nodes[active_ids[j]].persistent_id),
+                    std::max(gng_.nodes[active_ids[i]].persistent_id,
+                             gng_.nodes[active_ids[j]].persistent_id));
+                close_pairs.insert(pair);
+                uint32_t& count=meso_node_merge_counts_[pair];
+                if(count<confirmation) ++count;
+                if(count>=confirmation && distance<closest_distance){
+                    closest_distance=distance;
+                    closest_first=active_ids[i];
+                    closest_second=active_ids[j];
+                }
+            }
+        }
+        for(auto it=meso_node_merge_counts_.begin();
+            it!=meso_node_merge_counts_.end();){
+            if(close_pairs.count(it->first)==0)
+                it=meso_node_merge_counts_.erase(it);
+            else ++it;
+        }
+        if(closest_first<0 || closest_second<0) return 0;
+        if(!gng_.mergeNodes({closest_first,closest_second})) return 0;
+        return 1;
+    }
+
+    void odomCallback(const nav_msgs::Odometry::ConstPtr& msg){
+
+        last_odometry_received_at_ = ros::Time::now();
+        if(odometry_timed_out_){
+            odometry_timed_out_ = false;
+            ROS_WARN("odomimu reception recovered; resuming mapper updates");
+        }
+
+        current_camera_pos_ <<
+        msg->pose.pose.position.x,
+        msg->pose.pose.position.y,
+        msg->pose.pose.position.z;
+
+        current_imu_orientation_ = Eigen::Quaternionf(
+            msg->pose.pose.orientation.w,
+            msg->pose.pose.orientation.x,
+            msg->pose.pose.orientation.y,
+            msg->pose.pose.orientation.z).normalized();
+
+        PoseObservation pose;
+        pose.position = current_camera_pos_;
+        pose.orientation = current_imu_orientation_;
+        odom_imu_poses_[msg->header.stamp] = pose;
+        while(odom_imu_poses_.size() > 1000){
+            odom_imu_poses_.erase(odom_imu_poses_.begin());
+        }
+
+        pose_received_ = true;
+
+        if(!extrinsic_received_){
+            return;
+        }
+        const PoseObservation camera_pose=cameraPoseAt(msg->header.stamp);
+        geometry_msgs::PoseStamped camera_pose_msg;
+        camera_pose_msg.header=msg->header;
+        camera_pose_msg.header.frame_id="global";
+        camera_pose_msg.pose.position.x=camera_pose.position.x();
+        camera_pose_msg.pose.position.y=camera_pose.position.y();
+        camera_pose_msg.pose.position.z=camera_pose.position.z();
+        camera_pose_msg.pose.orientation.x=camera_pose.orientation.x();
+        camera_pose_msg.pose.orientation.y=camera_pose.orientation.y();
+        camera_pose_msg.pose.orientation.z=camera_pose.orientation.z();
+        camera_pose_msg.pose.orientation.w=camera_pose.orientation.w();
+        current_camera_pose_pub_.publish(camera_pose_msg);
+
+    }
+
+    void odometryWatchdogCallback(const ros::TimerEvent&){
+        if(odometry_timeout_ <= 0.0){
+            return;
+        }
+        const ros::Time now = ros::Time::now();
+        // Do not enter the odometry-loss pause during the initial exploration
+        // delay. The watchdog becomes active as soon as the delay finishes.
+        if(exploration_start_delay_ > 0.0 &&
+           (now-node_started_at_).toSec() < exploration_start_delay_){
+            return;
+        }
+        const ros::Time reference = last_odometry_received_at_.isZero()
+            ? node_started_at_ : last_odometry_received_at_;
+        if(reference.isZero() ||
+           (now-reference).toSec() <= odometry_timeout_){
+            return;
+        }
+
+        if(!odometry_timed_out_){
+            odometry_timed_out_ = true;
+            odom_imu_poses_.clear();
+            ray_feature_lifetime_.clear();
+            ray_feature_previous_positions_.clear();
+            latest_slam_obstacles_->clear();
+            points_slam_received_=false;
+            current_camera_pos_.setZero();
+            current_imu_orientation_ = Eigen::Quaternionf::Identity();
+            geometry_msgs::Vector3Stamped recovery;
+            recovery.header.stamp=now;
+            recovery.header.frame_id="global";
+            connectivity_recovery_direction_pub_.publish(recovery);
+            ROS_WARN_STREAM("odomimu has been unavailable for "
+                << odometry_timeout_ << " seconds; pausing keyframes and graph "
+                << "updates and fixing camera pose at origin");
+        }
+
+        geometry_msgs::PoseStamped origin;
+        origin.header.stamp = now;
+        origin.header.frame_id = "global";
+        origin.pose.orientation.w = 1.0;
+        current_camera_pose_pub_.publish(origin);
+    }
+
+    void loopPoseCallback(const nav_msgs::Odometry::ConstPtr& msg){
+        // loop_pose remains subscribed as an Open-VINS input, but it is not a
+        // vehicle/camera pose source. All pose references use cameraPoseAt().
+        (void)msg;
+    }
+
+    void loopExtrinsicCallback(const nav_msgs::Odometry::ConstPtr& msg){
+        imu_to_camera_.position << msg->pose.pose.position.x,
+                                   msg->pose.pose.position.y,
+                                   msg->pose.pose.position.z;
+        imu_to_camera_.orientation = Eigen::Quaternionf(
+            msg->pose.pose.orientation.w,
+            msg->pose.pose.orientation.x,
+            msg->pose.pose.orientation.y,
+            msg->pose.pose.orientation.z).normalized();
+        extrinsic_received_ = true;
+    }
+
+    PoseObservation cameraPoseAt(const ros::Time& stamp) const {
+        PoseObservation imu_pose;
+        if(!odom_imu_poses_.empty()){
+            auto nearest = odom_imu_poses_.lower_bound(stamp);
+            if(nearest == odom_imu_poses_.end()){
+                nearest = std::prev(odom_imu_poses_.end());
+            }
+            else if(nearest != odom_imu_poses_.begin()){
+                const auto previous = std::prev(nearest);
+                if((stamp - previous->first).toSec() <
+                   (nearest->first - stamp).toSec()){
+                    nearest = previous;
+                }
+            }
+            imu_pose = nearest->second;
+        }
+        else{
+            imu_pose.position = current_camera_pos_;
+            imu_pose.orientation = current_imu_orientation_;
+        }
+
+        if(!extrinsic_received_){
+            return imu_pose;
+        }
+
+        PoseObservation camera_pose;
+        camera_pose.position = imu_pose.position
+            + imu_pose.orientation * imu_to_camera_.position;
+        camera_pose.orientation =
+            (imu_pose.orientation * imu_to_camera_.orientation).normalized();
+        return camera_pose;
+    }
+
+    void detectKeyframeFeatures(const cv::Mat& gray){
+        keyframe_features_.clear();
+        cv::goodFeaturesToTrack(
+            gray, keyframe_features_, std::max(keyframe_max_features_, 1),
+            0.01, 10.0);
+    }
+
+    void storeKeyframe(const cv::Mat& gray, const ros::Time& stamp){
+        keyframe_image_ = gray.clone();
+        detectKeyframeFeatures(keyframe_image_);
+
+        KeyframePose keyframe;
+        keyframe.stamp = stamp;
+        keyframe.pose = cameraPoseAt(stamp);
+        if(!latest_tracked_feature_count_stamp_.isZero() &&
+           std::fabs((stamp-latest_tracked_feature_count_stamp_).toSec())<=
+               micro_tracked_feature_max_age_)
+            keyframe.tracked_feature_count=latest_tracked_feature_count_;
+        keyframe_poses_.push_back(keyframe);
+        updateMacroKeyframeAssignments();
+        saveMapIfExplorationComplete();
+        publishKeyframeMarkers(stamp);
+        publishMicroGraph(stamp);
+
+        /* ROS_INFO_STREAM(
+            "stored keyframe=" << keyframe_poses_.size() - 1
+            << " stamp=" << stamp
+            << " position=" << keyframe.pose.position.transpose()
+            << " orientation_xyzw=["
+            << keyframe.pose.orientation.x() << ", "
+            << keyframe.pose.orientation.y() << ", "
+            << keyframe.pose.orientation.z() << ", "
+            << keyframe.pose.orientation.w() << "]"); */
+    }
+
+    void publishKeyframeMarkers(const ros::Time& stamp){
+        visualization_msgs::Marker marker;
+        marker.header.stamp = stamp;
+        marker.header.frame_id = "global";
+        marker.ns = "gng_keyframe_poses";
+        marker.id = 0;
+        marker.type = visualization_msgs::Marker::TRIANGLE_LIST;
+        marker.action = visualization_msgs::Marker::ADD;
+        marker.pose.orientation.w = 1.0;
+        marker.scale.x = 1.0;
+        marker.scale.y = 1.0;
+        marker.scale.z = 1.0;
+        marker.color.r = 1.0;
+        marker.color.g = 0.8;
+        marker.color.b = 0.0;
+        marker.color.a = 1.0;
+
+        const float length = std::max(keyframe_marker_length_, 0.01f);
+        const float half_width = std::max(keyframe_marker_width_, 0.01f) * 0.5f;
+        const Eigen::Vector3f local_vertices[3] = {
+            // Camera optical coordinates: +Z is the viewing direction and
+            // +X is horizontal.  Place the triangle in the local XZ plane so
+            // it is visible as a triangle from a global top-down view.
+            Eigen::Vector3f(0.0f, 0.0f, length),
+            Eigen::Vector3f(-half_width, 0.0f, -0.4f * length),
+            Eigen::Vector3f(half_width, 0.0f, -0.4f * length)
+        };
+        marker.points.reserve(keyframe_poses_.size() * 3);
+        for(const auto& keyframe : keyframe_poses_){
+            for(const auto& local : local_vertices){
+                const Eigen::Vector3f world = keyframe.pose.position +
+                    keyframe.pose.orientation * local;
+                geometry_msgs::Point point;
+                point.x = world.x();
+                point.y = world.y();
+                point.z = world.z();
+                marker.points.push_back(point);
+            }
+        }
+        keyframe_marker_pub_.publish(marker);
+    }
+
+    void imageCallback(const sensor_msgs::Image::ConstPtr& msg){
+        cv_bridge::CvImageConstPtr image;
+        try{
+            image = cv_bridge::toCvShare(
+                msg, sensor_msgs::image_encodings::MONO8);
+        }
+        catch(const cv_bridge::Exception& exception){
+            ROS_ERROR_STREAM_THROTTLE(
+                2.0, "Failed to convert keyframe image: " << exception.what());
+            return;
+        }
+
+        cv::Mat edge_image;
+        int aperture=std::max(3,camera_edge_canny_aperture_size_);
+        if(aperture%2==0) ++aperture;
+        aperture=std::min(aperture,7);
+        cv::Canny(
+            image->image,edge_image,
+            std::max(0.0,camera_edge_canny_low_threshold_),
+            std::max(camera_edge_canny_low_threshold_,
+                     camera_edge_canny_high_threshold_),
+            aperture,true);
+        camera_edge_image_pub_.publish(
+            cv_bridge::CvImage(
+                msg->header,sensor_msgs::image_encodings::MONO8,edge_image)
+                .toImageMsg());
+
+        if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_){
+            // Open-VINSの位置姿勢出力より前に届いた画像は採用しない。
+            // 出力受信後に到着した最初の画像を第0キーフレームとする。
+            return;
+        }
+
+        // Open-VINS起動後、このノードが最初に受信した画像を必ず採用する。
+        if(keyframe_image_.empty()){
+            storeKeyframe(image->image, msg->header.stamp);
+            return;
+        }
+
+        if(keyframe_features_.empty()){
+            ROS_WARN_THROTTLE(2.0,
+                "No features in the current keyframe; replacing it");
+            storeKeyframe(image->image, msg->header.stamp);
+            return;
+        }
+
+        std::vector<cv::Point2f> current_points;
+        std::vector<unsigned char> tracking_status;
+        std::vector<float> tracking_error;
+        cv::calcOpticalFlowPyrLK(
+            keyframe_image_, image->image, keyframe_features_, current_points,
+            tracking_status, tracking_error);
+
+        std::size_t common_count = 0;
+        for(std::size_t index = 0; index < tracking_status.size(); ++index){
+            if(!tracking_status[index]) continue;
+            if(index >= tracking_error.size() ||
+               !std::isfinite(tracking_error[index]) ||
+               tracking_error[index] > keyframe_max_tracking_error_){
+                continue;
+            }
+            const cv::Point2f& point = current_points[index];
+            if(point.x >= 0.0f && point.y >= 0.0f &&
+               point.x < image->image.cols && point.y < image->image.rows){
+                ++common_count;
+            }
+        }
+
+        const float tracking_ratio = static_cast<float>(common_count) /
+            static_cast<float>(keyframe_features_.size());
+
+        if(tracking_ratio < keyframe_tracking_ratio_threshold_){
+            storeKeyframe(image->image, msg->header.stamp);
+        }
+    }
+
+    void pointsSlamCallback(const sensor_msgs::PointCloud2::ConstPtr& msg){
+
+        if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_){
+            return;
+        }
+
+        pcl::PointCloud<pcl::PointXYZ>::Ptr obstacle_cloud(
+            new pcl::PointCloud<pcl::PointXYZ>());
+
+        const PoseObservation camera_pose = cameraPoseAt(msg->header.stamp);
+
+        bool has_x=false;
+        bool has_y=false;
+        bool has_z=false;
+        for(const auto& field : msg->fields){
+            if(field.name=="x") has_x=true;
+            else if(field.name=="y") has_y=true;
+            else if(field.name=="z") has_z=true;
+        }
+        if(!has_x || !has_y || !has_z){
+            ROS_WARN_THROTTLE(5.0,
+                "points_slam has no complete xyz fields; mapper update skipped");
+            return;
+        }
+
+        sensor_msgs::PointCloud2ConstIterator<float> iter_x(*msg,"x");
+        sensor_msgs::PointCloud2ConstIterator<float> iter_y(*msg,"y");
+        sensor_msgs::PointCloud2ConstIterator<float> iter_z(*msg,"z");
+        for(;iter_x!=iter_x.end();++iter_x,++iter_y,++iter_z){
+            Eigen::Vector3f feature(*iter_x,*iter_y,*iter_z);
+            if(!feature.allFinite()) continue;
+
+            const Eigen::Vector3f feature_in_camera =
+                camera_pose.orientation.conjugate() *
+                (feature - camera_pose.position);
+            const float depth = feature_in_camera.z();
+            if(depth <= 0.0f || depth < minimum_feature_depth_ ||
+               depth > maximum_feature_depth_){
+                continue;
+            }
+
+            // points_slam contains landmarks already retained in the
+            // Open-VINS SLAM state. The ROS message exposes xyz only, so
+            // feature-ID-based lifetime and jump tests are not applicable.
+            obstacle_cloud->push_back(
+                pcl::PointXYZ(feature.x(), feature.y(), feature.z()));
+        }
+
+        latest_slam_obstacles_=obstacle_cloud;
+        points_slam_received_=true;
+    }
+
+    void loopFCallback(const sensor_msgs::PointCloud::ConstPtr& msg){
+        if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_){
+            return;
+        }
+
+        const PoseObservation camera_pose=cameraPoseAt(msg->header.stamp);
+        latest_free_space_ray_direction_.setZero();
+        latest_free_space_ray_valid_=false;
+        std::vector<Eigen::Vector3f> free_space_samples;
+        std::unordered_set<int> visible_feature_ids;
+        std::unordered_set<int> observed_feature_ids;
+        uint32_t valid_tracked_feature_count=0;
+
+        for(std::size_t i=0;i<msg->points.size();++i){
+            const auto& point=msg->points[i];
+            const Eigen::Vector3f feature(point.x,point.y,point.z);
+            if(!feature.allFinite() || i>=msg->channels.size() ||
+               msg->channels[i].values.size()<5) continue;
+
+            const int feature_id=static_cast<int>(
+                msg->channels[i].values[4]);
+            observed_feature_ids.insert(feature_id);
+            const Eigen::Vector3f feature_in_camera=
+                camera_pose.orientation.conjugate()*
+                (feature-camera_pose.position);
+            const float depth=feature_in_camera.z();
+            if(depth<=0.0f || depth<minimum_feature_depth_ ||
+               depth>maximum_feature_depth_){
+                ray_feature_lifetime_.erase(feature_id);
+                continue;
+            }
+
+            const auto previous=
+                ray_feature_previous_positions_.find(feature_id);
+            if(previous!=ray_feature_previous_positions_.end() &&
+               (feature-previous->second).norm()>
+                   maximum_ray_feature_position_jump_){
+                previous->second=feature;
+                ray_feature_lifetime_.erase(feature_id);
+                continue;
+            }
+            ray_feature_previous_positions_[feature_id]=feature;
+            visible_feature_ids.insert(feature_id);
+            ++ray_feature_lifetime_[feature_id];
+            if(ray_feature_lifetime_[feature_id]<
+               minimum_ray_feature_track_frames_) continue;
+
+            if(valid_tracked_feature_count<
+               std::numeric_limits<uint32_t>::max())
+                ++valid_tracked_feature_count;
+
+            auto samples = generateFreeSpaceSamples(camera_pose.position, feature);
+            free_space_samples.insert(
+                free_space_samples.end(),samples.begin(),samples.end());
+        }
+
+        for(auto it=ray_feature_lifetime_.begin();
+            it!=ray_feature_lifetime_.end();){
+            if(visible_feature_ids.count(it->first)==0)
+                it=ray_feature_lifetime_.erase(it);
+            else ++it;
+        }
+        for(auto it=ray_feature_previous_positions_.begin();
+            it!=ray_feature_previous_positions_.end();){
+            if(observed_feature_ids.count(it->first)==0)
+                it=ray_feature_previous_positions_.erase(it);
+            else ++it;
+        }
+        latest_tracked_feature_count_=valid_tracked_feature_count;
+        latest_tracked_feature_count_stamp_=msg->header.stamp;
+
+        // Obstacle checks use only persistent landmarks from points_slam.
+        // loop_feats remains the source of free-space rays, but is never
+        // reused as an obstacle cloud when points_slam is absent or empty.
+        const auto obstacle_cloud=latest_slam_obstacles_;
+        if(!obstacle_cloud->empty() && !free_space_samples.empty()){
+            pcl::KdTreeFLANN<pcl::PointXYZ> obstacle_tree;
+            obstacle_tree.setInputCloud(obstacle_cloud);
+
+            const float minimum_clearance =
+                std::max(free_space_obstacle_clearance_, 0.0f);
+            const float minimum_clearance_squared =
+                minimum_clearance * minimum_clearance;
+            std::vector<Eigen::Vector3f> collision_free_samples;
+            collision_free_samples.reserve(free_space_samples.size());
+            std::vector<int> nearest_index(1);
+            std::vector<float> nearest_squared_distance(1);
+
+            for(const auto& sample : free_space_samples){
+                const pcl::PointXYZ query(sample.x(), sample.y(), sample.z());
+                if(obstacle_tree.nearestKSearch(
+                       query, 1, nearest_index, nearest_squared_distance) > 0 &&
+                   nearest_squared_distance.front() >= minimum_clearance_squared){
+                    collision_free_samples.push_back(sample);
+                }
+            }
+            free_space_samples.swap(collision_free_samples);
+        }
+
+        // Every remaining point belongs to a ray that passed the same
+        // obstacle-clearance test as GNG free-space learning. Select the ray
+        // direction whose angle is closest to the current camera optical +Z
+        // direction for low-connectivity recovery motion.
+        if(!obstacle_cloud->empty() && !free_space_samples.empty()){
+            const Eigen::Vector3f camera_forward=
+                camera_pose.orientation*Eigen::Vector3f::UnitZ();
+            float best_alignment=-std::numeric_limits<float>::infinity();
+            for(const auto& sample : free_space_samples){
+                Eigen::Vector3f direction=sample-camera_pose.position;
+                const float length=direction.norm();
+                if(length<=1.0e-6f) continue;
+                direction/=length;
+                const float alignment=direction.dot(camera_forward);
+                if(!latest_free_space_ray_valid_ ||
+                   alignment>best_alignment){
+                    best_alignment=alignment;
+                    latest_free_space_ray_direction_=direction;
+                    latest_free_space_ray_valid_=true;
+                }
+            }
+        }
+
+        if(!free_space_samples.empty()){
+            expandMesoNodeLimitIfNeeded();
+            gng_.gngTrainWithDistantInsertion(
+                free_space_samples, meso_distant_sample_insert_distance_);
+            mergeCloseMesoNodes();
+            if(points_slam_received_ && !obstacle_cloud->empty())
+                updateMesoEdgeObstacleDetections(*obstacle_cloud);
+            removePersistentlyIsolatedMesoNodes();
+            // Temporarily disabled: keep meso nodes in connected components
+            // other than the component containing the current-nearest node.
+            // retainCurrentMesoConnectedComponent(camera_pose.position);
+            removeSmallMesoConnectedComponents();
+            expandMesoNodeLimitIfNeeded();
+            updateMacroLayer();
+            publishHierarchicalGraphs(msg->header.stamp);
+        }
+    }
+
+    void publishHierarchicalGraphs(const ros::Time& stamp){
+        gng_mapper::TopologicalGraph meso;
+        meso.header.stamp = stamp; meso.header.frame_id = "global"; meso.layer = "meso";
+        const ros::Time now = ros::Time::now();
+        const bool goal_selection_enabled = exploration_start_delay_ <= 0.0 ||
+            (now-node_started_at_).toSec() >= exploration_start_delay_;
+        int64_t least_id = -1;
+        for(const auto& node : gng_.nodes){
+            if(node.id<0) continue;
+            gng_mapper::GraphNode out;
+            out.id = static_cast<int64_t>(node.persistent_id);
+            const auto parent=meso_to_macro_.find(node.persistent_id);
+            out.parent_id=parent==meso_to_macro_.end()?-1:parent->second;
+            out.pose.position.x=node.weight.x();
+            out.pose.position.y=node.weight.y();
+            out.pose.position.z=node.weight.z();
+            // Meso nodes represent positions only. GraphNode uses Pose so an
+            // identity quaternion is published as a neutral placeholder; it
+            // is not an meso-node target attitude.
+            out.pose.orientation.w=1.0;
+            out.observation_count = node.observation_count;
+            out.assigned_meso_count = 0;
+            out.assigned_keyframe_count = 0;
+            for(std::size_t bin=0;bin<12;++bin)
+                out.keyframe_yaw_bin_counts[bin]=0;
+            meso.nodes.push_back(out);
+        }
+
+        // Determine the meso connected component that is reachable from the
+        // node nearest to the current camera position. Goal-area (macro)
+        // selection remains unchanged; this set filters only the final meso
+        // goal candidates inside the selected macro area.
+        std::unordered_map<int64_t,std::vector<int64_t>> meso_adjacency;
+        for(const auto& item : gng_.edges_per_node){
+            const int from_index=item.first;
+            if(from_index<0 ||
+               from_index>=static_cast<int>(gng_.nodes.size()) ||
+               gng_.nodes[from_index].id<0) continue;
+            const int64_t from_id=static_cast<int64_t>(
+                gng_.nodes[from_index].persistent_id);
+            for(const int to_index : item.second){
+                if(to_index<0 ||
+                   to_index>=static_cast<int>(gng_.nodes.size()) ||
+                   gng_.nodes[to_index].id<0) continue;
+                meso_adjacency[from_id].push_back(static_cast<int64_t>(
+                    gng_.nodes[to_index].persistent_id));
+            }
+        }
+        const Eigen::Vector3f goal_selection_position=
+            cameraPoseAt(stamp).position;
+        int64_t nearest_current_meso_id=-1;
+        float nearest_current_meso_squared=
+            std::numeric_limits<float>::infinity();
+        for(const auto& node : meso.nodes){
+            const Eigen::Vector3f position(
+                static_cast<float>(node.pose.position.x),
+                static_cast<float>(node.pose.position.y),
+                static_cast<float>(node.pose.position.z));
+            const float squared=
+                (position-goal_selection_position).squaredNorm();
+            if(squared<nearest_current_meso_squared){
+                nearest_current_meso_squared=squared;
+                nearest_current_meso_id=node.id;
+            }
+        }
+        std::unordered_set<int64_t> reachable_meso_ids;
+        if(nearest_current_meso_id>=0){
+            std::vector<int64_t> pending(1,nearest_current_meso_id);
+            reachable_meso_ids.insert(nearest_current_meso_id);
+            while(!pending.empty()){
+                const int64_t current_id=pending.back();
+                pending.pop_back();
+                const auto neighbours=meso_adjacency.find(current_id);
+                if(neighbours==meso_adjacency.end()) continue;
+                for(const int64_t neighbour_id : neighbours->second)
+                    if(reachable_meso_ids.insert(neighbour_id).second)
+                        pending.push_back(neighbour_id);
+            }
+        }
+        const double reachable_ratio=meso.nodes.empty()?0.0:
+            static_cast<double>(reachable_meso_ids.size())/
+            static_cast<double>(meso.nodes.size());
+        const bool connectivity_recovery_active=
+            !meso.nodes.empty() && latest_free_space_ray_valid_ &&
+            reachable_ratio<
+                std::max(0.0,connectivity_recovery_min_reachable_ratio_);
+        geometry_msgs::Vector3Stamped recovery_direction;
+        recovery_direction.header=meso.header;
+        if(connectivity_recovery_active){
+            recovery_direction.vector.x=latest_free_space_ray_direction_.x();
+            recovery_direction.vector.y=latest_free_space_ray_direction_.y();
+            recovery_direction.vector.z=latest_free_space_ray_direction_.z();
+        }
+        connectivity_recovery_direction_pub_.publish(recovery_direction);
+        int64_t current_macro_id=-1;
+        for(const auto& node : meso.nodes)
+            if(node.id==nearest_current_meso_id){
+                current_macro_id=node.parent_id;
+                break;
+            }
+
+        struct GoalCandidate {
+            const gng_mapper::GraphNode* node=nullptr;
+            float yaw=0.0f;
+            int64_t macro_id=-1;
+        };
+        const auto normalize_yaw=[](float yaw){
+            return std::atan2(std::sin(yaw),std::cos(yaw));
+        };
+        const auto six_sector_count=[](
+            const MacroNode& macro,std::size_t sector){
+            return static_cast<uint64_t>(
+                macro.keyframe_yaw_bin_counts[sector]);
+        };
+        const auto covered_six_sectors=[&](const MacroNode& macro){
+            std::size_t covered=0;
+            for(std::size_t sector=0;sector<6;++sector)
+                if(six_sector_count(macro,sector)>=
+                   macro_covered_yaw_min_keyframes_) ++covered;
+            return covered;
+        };
+        const auto six_sectors_complete=[&](const MacroNode& macro){
+            return covered_six_sectors(macro)==6;
+        };
+        const auto select_goal=[&](int64_t excluded_id){
+            GoalCandidate result;
+            if(macro_nodes_.empty()) return result;
+
+            const MacroNode* selected_macro=nullptr;
+            std::size_t selected_covered_yaw_bins=
+                std::numeric_limits<std::size_t>::max();
+            const auto has_meso_candidate=[&](const MacroNode& macro){
+                for(const auto& node : meso.nodes)
+                    if(node.parent_id==macro.id && node.id!=excluded_id)
+                        return true;
+                return false;
+            };
+
+            // Once a macro area is selected, keep choosing meso goals inside
+            // it until all six 60-degree sectors contain at least the required
+            // number of keyframes.
+            for(const auto& macro : macro_nodes_)
+                if(macro.id==selected_macro_goal_id_ &&
+                   !six_sectors_complete(macro) &&
+                   has_meso_candidate(macro)){
+                    selected_macro=&macro;
+                    selected_covered_yaw_bins=covered_six_sectors(macro);
+                    break;
+                }
+
+            // When no unfinished macro mission is already locked, finish the
+            // six shooting sectors of the area containing the vehicle before
+            // selecting an area elsewhere in the map.
+            if(selected_macro==nullptr && current_macro_id>=0){
+                for(const auto& macro : macro_nodes_)
+                    if(macro.id==current_macro_id &&
+                       !six_sectors_complete(macro) &&
+                       has_meso_candidate(macro)){
+                        selected_macro=&macro;
+                        selected_covered_yaw_bins=
+                            covered_six_sectors(macro);
+                        break;
+                    }
+            }
+
+            const bool completed_previous_macro=std::any_of(
+                macro_nodes_.begin(),macro_nodes_.end(),
+                [&](const MacroNode& macro){
+                    return macro.id==selected_macro_goal_id_ &&
+                        six_sectors_complete(macro);
+                });
+            for(int pass=0;selected_macro==nullptr && pass<2;++pass){
+              for(const auto& macro : macro_nodes_){
+                if(completed_previous_macro && pass==0 &&
+                   macro.id==selected_macro_goal_id_) continue;
+                if(!has_meso_candidate(macro)) continue;
+                const std::size_t covered_yaw_bins=
+                    covered_six_sectors(macro);
+                if(selected_macro==nullptr ||
+                   covered_yaw_bins<selected_covered_yaw_bins ||
+                   (covered_yaw_bins==selected_covered_yaw_bins &&
+                    (macro.assigned_keyframe_count<
+                         selected_macro->assigned_keyframe_count ||
+                     (macro.assigned_keyframe_count==
+                          selected_macro->assigned_keyframe_count &&
+                      macro.id<selected_macro->id)))){
+                    selected_macro=&macro;
+                    selected_covered_yaw_bins=covered_yaw_bins;
+                }
+              }
+            }
+            if(selected_macro==nullptr) return result;
+
+            const float pi=3.14159265358979323846f;
+            const float bin_width=pi/3.0f;
+            const auto goal_from_macro=[&](const MacroNode& macro){
+                GoalCandidate candidate;
+                candidate.macro_id=macro.id;
+                std::size_t least_bin=0;
+                for(std::size_t bin=1;bin<6;++bin)
+                    if(six_sector_count(macro,bin)<
+                       six_sector_count(macro,least_bin))
+                        least_bin=bin;
+                candidate.yaw=-pi+
+                    (static_cast<float>(least_bin)+0.5f)*bin_width;
+
+                const gng_mapper::GraphNode* fallback=nullptr;
+                float best_sector_error=
+                    std::numeric_limits<float>::infinity();
+                float best_sector_distance=-1.0f;
+                float fallback_error=
+                    std::numeric_limits<float>::infinity();
+                for(const auto& node : meso.nodes){
+                    if(node.parent_id!=macro.id ||
+                       node.id==excluded_id ||
+                       reachable_meso_ids.count(node.id)==0) continue;
+                    const float dx=static_cast<float>(node.pose.position.x)-
+                        macro.position.x();
+                    const float dy=static_cast<float>(node.pose.position.y)-
+                        macro.position.y();
+                    const float planar_distance=std::hypot(dx,dy);
+                    if(planar_distance<=1.0e-4f){
+                        if(fallback==nullptr) fallback=&node;
+                        continue;
+                    }
+                    const float bearing=std::atan2(dy,dx);
+                    const float error=std::abs(normalize_yaw(
+                        bearing-candidate.yaw));
+                    if(error<fallback_error){
+                        fallback_error=error;
+                        fallback=&node;
+                    }
+                    if(error>0.5f*bin_width) continue;
+                    if(candidate.node==nullptr ||
+                       error<best_sector_error ||
+                       (error==best_sector_error &&
+                        planar_distance>best_sector_distance)){
+                        candidate.node=&node;
+                        best_sector_error=error;
+                        best_sector_distance=planar_distance;
+                    }
+                }
+                if(candidate.node==nullptr) candidate.node=fallback;
+                if(candidate.node!=nullptr){
+                    // The macro observation counts decide the target area and
+                    // are also used above to choose its meso position. Once
+                    // that position is fixed, choose the shooting attitude
+                    // from the direction containing the fewest meso nodes.
+                    // Each of the six directions uses its 60-degree sector
+                    // (horizontal +/-30 degrees), with no distance limit.
+                    const float macro_preferred_yaw=candidate.yaw;
+                    std::size_t least_visible_count=
+                        std::numeric_limits<std::size_t>::max();
+                    float least_yaw=macro_preferred_yaw;
+                    float least_tie_error=
+                        std::numeric_limits<float>::infinity();
+                    for(std::size_t yaw_bin=0;yaw_bin<6;++yaw_bin){
+                        const float yaw=-pi+
+                            (static_cast<float>(yaw_bin)+0.5f)*bin_width;
+                        std::size_t visible_count=0;
+                        for(const auto& other : meso.nodes){
+                            if(other.id==candidate.node->id) continue;
+                            const float dx=static_cast<float>(
+                                other.pose.position.x-
+                                candidate.node->pose.position.x);
+                            const float dy=static_cast<float>(
+                                other.pose.position.y-
+                                candidate.node->pose.position.y);
+                            if(std::hypot(dx,dy)<=1.0e-4f) continue;
+                            const float bearing=std::atan2(dy,dx);
+                            if(std::abs(normalize_yaw(bearing-yaw))<=
+                               0.5f*bin_width)
+                                ++visible_count;
+                        }
+                        const float tie_error=std::abs(normalize_yaw(
+                            yaw-macro_preferred_yaw));
+                        if(visible_count<least_visible_count ||
+                           (visible_count==least_visible_count &&
+                            tie_error<least_tie_error)){
+                            least_visible_count=visible_count;
+                            least_yaw=yaw;
+                            least_tie_error=tie_error;
+                        }
+                    }
+                    candidate.yaw=least_yaw;
+                }
+                return candidate;
+            };
+
+            // If the initially selected macro has no meso node reachable from
+            // the vehicle-side component, retry the same selection procedure
+            // in the nearest untried macro. Continue until a candidate is
+            // found or all macros containing meso nodes have been checked.
+            std::unordered_set<int64_t> tried_macro_ids;
+            const MacroNode* candidate_macro=selected_macro;
+            while(candidate_macro!=nullptr){
+                const GoalCandidate candidate=goal_from_macro(*candidate_macro);
+                if(candidate.node!=nullptr) return candidate;
+                tried_macro_ids.insert(candidate_macro->id);
+
+                const MacroNode* nearest_untried=nullptr;
+                float nearest_squared=std::numeric_limits<float>::infinity();
+                for(const auto& macro : macro_nodes_){
+                    if(tried_macro_ids.count(macro.id)!=0) continue;
+                    bool has_meso=false;
+                    for(const auto& node : meso.nodes){
+                        if(node.parent_id==macro.id &&
+                           node.id!=excluded_id){
+                            has_meso=true;
+                            break;
+                        }
+                    }
+                    if(!has_meso) continue;
+                    const float squared=(macro.position-
+                        candidate_macro->position).squaredNorm();
+                    if(nearest_untried==nullptr ||
+                       squared<nearest_squared ||
+                       (squared==nearest_squared &&
+                        macro.id<nearest_untried->id)){
+                        nearest_untried=&macro;
+                        nearest_squared=squared;
+                    }
+                }
+                candidate_macro=nearest_untried;
+            }
+            return result;
+        };
+        const GoalCandidate best_candidate=goal_selection_enabled
+            ?select_goal(-1):GoalCandidate();
+        if(best_candidate.node!=nullptr) least_id=best_candidate.node->id;
+
+        // Keep the selected target regardless of graph/keyframe updates. Select
+        // another target only when it is reached or its 120-second lifetime
+        // expires.
+        auto find_meso = [&meso](int64_t id) -> const gng_mapper::GraphNode* {
+            for(const auto& node : meso.nodes) if(node.id==id) return &node;
+            return nullptr;
+        };
+        const gng_mapper::GraphNode* selected=nullptr;
+        if(!goal_selection_enabled){
+            selected_meso_goal_id_=-1;
+            selected_macro_goal_id_=-1;
+            selected_meso_goal_yaw_=0.0f;
+            selected_meso_goal_since_=now;
+            reached_meso_goal_id_=-1;
+            meso_goal_reached_pending_=false;
+        }else{
+          selected=find_meso(selected_meso_goal_id_);
+          if(selected!=nullptr &&
+             reachable_meso_ids.count(selected_meso_goal_id_)==0)
+              selected=nullptr;
+          if(selected==nullptr){
+            selected_meso_goal_id_=least_id;
+            selected_macro_goal_id_=best_candidate.macro_id;
+            selected_meso_goal_yaw_=best_candidate.yaw;
+            selected=find_meso(selected_meso_goal_id_);
+            selected_meso_goal_since_=now;
+            meso_goal_reached_pending_=false;
+          }
+          else {
+            if(meso_goal_reached_pending_ &&
+               reached_meso_goal_id_!=selected_meso_goal_id_){
+              reached_meso_goal_id_=-1;
+              meso_goal_reached_pending_=false;
+            }
+            const bool reached = meso_goal_reached_pending_ &&
+                reached_meso_goal_id_==selected_meso_goal_id_;
+            const bool timed_out = exploration_goal_update_timeout_>0.0 &&
+                (now-selected_meso_goal_since_).toSec()>=
+                    exploration_goal_update_timeout_;
+            bool selected_macro_complete=false;
+            for(const auto& macro : macro_nodes_)
+                if(macro.id==selected_macro_goal_id_){
+                    selected_macro_complete=six_sectors_complete(macro);
+                    break;
+                }
+            if(reached || timed_out || selected_macro_complete){
+            const GoalCandidate alternative=select_goal(selected_meso_goal_id_);
+            if(alternative.node!=nullptr){
+                selected_meso_goal_id_=alternative.node->id;
+                selected_macro_goal_id_=alternative.macro_id;
+                selected_meso_goal_yaw_=alternative.yaw;
+                selected=alternative.node;
+            }
+            selected_meso_goal_since_=now;
+            reached_meso_goal_id_=-1;
+            meso_goal_reached_pending_=false;
+            }
+          }
+        }
+        least_id=selected_meso_goal_id_;
+        // Freeze every node in the controller's accepted meso path, plus the
+        // selected goal while the replacement path is being planned.
+        std::vector<int64_t> frozen=planned_meso_path_ids_;
+        if(selected_meso_goal_id_>=0 &&
+           std::find(frozen.begin(),frozen.end(),selected_meso_goal_id_)==
+               frozen.end()) frozen.push_back(selected_meso_goal_id_);
+        gng_.setFrozenPersistentNodes(frozen);
+        selected=find_meso(least_id);
+        // Publish the GNG's learned topology directly. Internal node indices
+        // may be reused, so convert both endpoints to persistent global IDs.
+        for(const auto& item : gng_.edges_per_node){
+            const int from_index=item.first;
+            if(from_index<0 ||
+               from_index>=static_cast<int>(gng_.nodes.size()) ||
+               gng_.nodes[from_index].id<0) continue;
+            for(const int to_index : item.second){
+                if(to_index<=from_index || to_index<0 ||
+                   to_index>=static_cast<int>(gng_.nodes.size()) ||
+                   gng_.nodes[to_index].id<0) continue;
+                gng_mapper::GraphEdge edge;
+                edge.from_id=static_cast<int64_t>(
+                    gng_.nodes[from_index].persistent_id);
+                edge.to_id=static_cast<int64_t>(
+                    gng_.nodes[to_index].persistent_id);
+                edge.distance=(gng_.nodes[from_index].weight-
+                               gng_.nodes[to_index].weight).norm();
+                edge.cost=edge.distance;
+                meso.edges.push_back(edge);
+            }
+        }
+        meso_graph_pub_.publish(meso);
+        publishMacroGraph(stamp);
+        publishMicroGraph(stamp);
+        if(least_id>=0){ gng_mapper::ExplorationGoal goal; goal.header=meso.header; goal.meso_node_id=least_id;
+            for(const auto& n:meso.nodes) if(n.id==least_id){goal.pose=n.pose;break;}
+            goal.pose.orientation.x=0.0; goal.pose.orientation.y=0.0;
+            goal.pose.orientation.z=std::sin(0.5f*selected_meso_goal_yaw_);
+            goal.pose.orientation.w=std::cos(0.5f*selected_meso_goal_yaw_);
+            exploration_goal_pub_.publish(goal); }
+        publishMesoGraphMarkers(meso, least_id);
+        ROS_INFO_STREAM_THROTTLE(
+            std::max(0.1,graph_node_count_log_period_),
+            "graph node counts: micro=" << micro_nodes_.size()
+            << ", meso=" << meso.nodes.size()
+            << ", macro=" << macro_nodes_.size());
+    }
+
+    void publishMicroGraph(const ros::Time& stamp){
+        gng_mapper::TopologicalGraph graph;
+        graph.header.stamp=stamp;
+        graph.header.frame_id="global";
+        graph.layer="micro";
+        for(const auto& micro : micro_nodes_){
+            gng_mapper::GraphNode node;
+            node.id=micro.id;
+            node.parent_id=micro.parent_macro_id;
+            node.pose.position.x=micro.pose.position.x();
+            node.pose.position.y=micro.pose.position.y();
+            node.pose.position.z=micro.pose.position.z();
+            node.pose.orientation.x=micro.pose.orientation.x();
+            node.pose.orientation.y=micro.pose.orientation.y();
+            node.pose.orientation.z=micro.pose.orientation.z();
+            node.pose.orientation.w=micro.pose.orientation.w();
+            node.observation_count=micro.tracked_feature_count;
+            node.assigned_meso_count=0;
+            node.assigned_keyframe_count=1;
+            for(std::size_t bin=0;bin<12;++bin)
+                node.keyframe_yaw_bin_counts[bin]=
+                    bin==micro.yaw_bin?1:0;
+            node.visible_meso_node_count=micro.visible_meso_node_count;
+            graph.nodes.push_back(node);
+        }
+        micro_graph_pub_.publish(graph);
+        publishMicroGraphMarkers(stamp);
+    }
+
+    void publishMicroGraphMarkers(const ros::Time& stamp){
+        visualization_msgs::MarkerArray markers;
+        visualization_msgs::Marker clear;
+        clear.header.stamp=stamp;
+        clear.header.frame_id="global";
+        clear.ns="gng_micro_viewpoints";
+        clear.action=visualization_msgs::Marker::DELETEALL;
+        markers.markers.push_back(clear);
+
+        constexpr float pi=3.14159265358979323846f;
+        const Eigen::Quaternionf arrow_x_to_camera_z(
+            Eigen::AngleAxisf(-0.5f*pi,Eigen::Vector3f::UnitY()));
+        int marker_id=0;
+        for(const auto& micro : micro_nodes_){
+            visualization_msgs::Marker marker;
+            marker.header.stamp=stamp;
+            marker.header.frame_id="global";
+            marker.ns="gng_micro_viewpoints";
+            marker.id=marker_id++;
+            marker.type=visualization_msgs::Marker::ARROW;
+            marker.action=visualization_msgs::Marker::ADD;
+            marker.pose.position.x=micro.pose.position.x();
+            marker.pose.position.y=micro.pose.position.y();
+            marker.pose.position.z=micro.pose.position.z();
+            const Eigen::Quaternionf orientation=
+                (micro.pose.orientation*arrow_x_to_camera_z).normalized();
+            marker.pose.orientation.x=orientation.x();
+            marker.pose.orientation.y=orientation.y();
+            marker.pose.orientation.z=orientation.z();
+            marker.pose.orientation.w=orientation.w();
+            marker.scale.x=std::max(micro_marker_length_,0.01f);
+            marker.scale.y=std::max(micro_marker_shaft_diameter_,0.01f);
+            marker.scale.z=std::max(micro_marker_head_diameter_,0.01f);
+            marker.color.r=1.0f;
+            marker.color.g=0.20f;
+            marker.color.b=0.70f;
+            marker.color.a=1.0f;
+            markers.markers.push_back(marker);
+        }
+        micro_nodes_marker_pub_.publish(markers);
+    }
+
+    void publishMacroGraph(const ros::Time& stamp){
+        gng_mapper::TopologicalGraph macro_graph;
+        macro_graph.header.stamp=stamp;
+        macro_graph.header.frame_id="global";
+        macro_graph.layer="macro";
+        std::unordered_map<int64_t,Eigen::Vector3f> positions;
+        for(const auto& macro : macro_nodes_){
+            gng_mapper::GraphNode out;
+            out.id=macro.id;
+            out.parent_id=-1;
+            out.pose.position.x=macro.position.x();
+            out.pose.position.y=macro.position.y();
+            out.pose.position.z=macro.position.z();
+            out.pose.orientation.w=1.0;
+            out.observation_count=0;
+            out.assigned_meso_count=macro.assigned_meso_count;
+            out.assigned_keyframe_count=macro.assigned_keyframe_count;
+            for(std::size_t bin=0;bin<12;++bin)
+                out.keyframe_yaw_bin_counts[bin]=bin<6
+                    ?macro.keyframe_yaw_bin_counts[bin]:0;
+            macro_graph.nodes.push_back(out);
+            positions.emplace(macro.id,macro.position);
+        }
+        for(const auto& connection : macro_edges_){
+            const auto from=positions.find(connection.first);
+            const auto to=positions.find(connection.second);
+            if(from==positions.end() || to==positions.end()) continue;
+            gng_mapper::GraphEdge edge;
+            edge.from_id=connection.first;
+            edge.to_id=connection.second;
+            edge.distance=(from->second-to->second).norm();
+            edge.cost=edge.distance;
+            macro_graph.edges.push_back(edge);
+        }
+        macro_graph_pub_.publish(macro_graph);
+        publishMacroGraphMarkers(macro_graph);
+    }
+
+    void publishMacroGraphMarkers(
+        const gng_mapper::TopologicalGraph& macro_graph) {
+        visualization_msgs::Marker nodes;
+        nodes.header = macro_graph.header;
+        nodes.ns = "gng_macro_nodes";
+        nodes.id = 0;
+        nodes.type = visualization_msgs::Marker::SPHERE_LIST;
+        nodes.action = visualization_msgs::Marker::ADD;
+        nodes.pose.orientation.w = 1.0;
+        nodes.scale.x = 0.60;
+        nodes.scale.y = 0.60;
+        nodes.scale.z = 0.60;
+        nodes.color.r = 1.0;
+        nodes.color.g = 0.55;
+        nodes.color.b = 0.0;
+        nodes.color.a = 1.0;
+
+        std::unordered_map<int64_t, geometry_msgs::Point> positions;
+        for (const auto& node : macro_graph.nodes) {
+            nodes.points.push_back(node.pose.position);
+            positions.emplace(node.id, node.pose.position);
+        }
+
+        visualization_msgs::Marker edges;
+        edges.header = macro_graph.header;
+        edges.ns = "gng_macro_edges";
+        edges.id = 0;
+        edges.type = visualization_msgs::Marker::LINE_LIST;
+        edges.action = visualization_msgs::Marker::ADD;
+        edges.pose.orientation.w = 1.0;
+        edges.scale.x = 0.14;
+        edges.color.r = 1.0;
+        edges.color.g = 1.0;
+        edges.color.b = 1.0;
+        edges.color.a = 1.0;
+        for (const auto& edge : macro_graph.edges) {
+            const auto from = positions.find(edge.from_id);
+            const auto to = positions.find(edge.to_id);
+            if (from == positions.end() || to == positions.end()) continue;
+            edges.points.push_back(from->second);
+            edges.points.push_back(to->second);
+        }
+
+        macro_nodes_marker_pub_.publish(nodes);
+        macro_edges_marker_pub_.publish(edges);
+
+        visualization_msgs::MarkerArray labels;
+        visualization_msgs::Marker clear_labels;
+        clear_labels.header = macro_graph.header;
+        clear_labels.ns = "gng_macro_keyframe_counts";
+        clear_labels.action = visualization_msgs::Marker::DELETEALL;
+        labels.markers.push_back(clear_labels);
+        int label_id = 0;
+        for (const auto& node : macro_graph.nodes) {
+            visualization_msgs::Marker label;
+            label.header = macro_graph.header;
+            label.ns = "gng_macro_keyframe_counts";
+            label.id = label_id++;
+            label.type = visualization_msgs::Marker::TEXT_VIEW_FACING;
+            label.action = visualization_msgs::Marker::ADD;
+            label.pose.position = node.pose.position;
+            label.pose.position.x += 0.40;
+            label.pose.position.y += 0.40;
+            label.pose.position.z += 0.45;
+            label.pose.orientation.w = 1.0;
+            label.scale.z = 0.45;
+            label.color.r = 1.0;
+            label.color.g = 0.55;
+            label.color.b = 0.0;
+            label.color.a = 1.0;
+            std::size_t covered_directions=0;
+            for(std::size_t direction=0;direction<6;++direction){
+                const uint64_t keyframes=static_cast<uint64_t>(
+                    node.keyframe_yaw_bin_counts[direction]);
+                if(keyframes>=macro_covered_yaw_min_keyframes_)
+                    ++covered_directions;
+            }
+            label.text=std::to_string(covered_directions)+"/6";
+            labels.markers.push_back(label);
+        }
+        macro_keyframe_count_marker_pub_.publish(labels);
+    }
+
+    void publishMesoGraphMarkers(
+        const gng_mapper::TopologicalGraph& meso,
+        int64_t goal_id) {
+        visualization_msgs::Marker nodes;
+        nodes.header = meso.header;
+        nodes.ns = "gng_meso_nodes";
+        nodes.id = 0;
+        nodes.type = visualization_msgs::Marker::SPHERE_LIST;
+        nodes.action = visualization_msgs::Marker::ADD;
+        nodes.pose.orientation.w = 1.0;
+        nodes.scale.x = 0.30;
+        nodes.scale.y = 0.30;
+        nodes.scale.z = 0.30;
+        nodes.color.r = 0.0;
+        nodes.color.g = 0.0;
+        nodes.color.b = 1.0;
+        nodes.color.a = 1.0;
+        for (const auto& node : meso.nodes) nodes.points.push_back(node.pose.position);
+
+        visualization_msgs::Marker edges;
+        edges.header = meso.header;
+        edges.ns = "gng_meso_edges";
+        edges.id = 0;
+        edges.type = visualization_msgs::Marker::LINE_LIST;
+        edges.action = visualization_msgs::Marker::ADD;
+        edges.pose.orientation.w = 1.0;
+        edges.scale.x = 0.08;
+        edges.color.r = 0.0;
+        edges.color.g = 1.0;
+        edges.color.b = 0.0;
+        edges.color.a = 1.0;
+        std::unordered_map<int64_t, geometry_msgs::Point> positions;
+        for (const auto& node : meso.nodes) positions.emplace(node.id, node.pose.position);
+        for (const auto& edge : meso.edges) {
+            const auto from = positions.find(edge.from_id);
+            const auto to = positions.find(edge.to_id);
+            if (from == positions.end() || to == positions.end()) continue;
+            edges.points.push_back(from->second);
+            edges.points.push_back(to->second);
+        }
+
+        visualization_msgs::Marker goal;
+        goal.header = meso.header;
+        goal.ns = "gng_meso_goal";
+        goal.id = 0;
+        goal.type = visualization_msgs::Marker::SPHERE;
+        goal.pose.orientation.w = 1.0;
+        goal.scale.x = 0.50;
+        goal.scale.y = 0.50;
+        goal.scale.z = 0.50;
+        goal.color.r = 1.0;
+        goal.color.g = 0.0;
+        goal.color.b = 0.0;
+        goal.color.a = 1.0;
+        goal.action = visualization_msgs::Marker::DELETE;
+        for (const auto& node : meso.nodes) {
+            if (node.id != goal_id) continue;
+            goal.pose = node.pose;
+            goal.action = visualization_msgs::Marker::ADD;
+            break;
+        }
+
+        meso_nodes_marker_pub_.publish(nodes);
+        meso_edges_marker_pub_.publish(edges);
+        exploration_goal_marker_pub_.publish(goal);
+    }
+
+    std::vector<Eigen::Vector3f> generateFreeSpaceSamples(const Eigen::Vector3f& camera, const Eigen::Vector3f& feature){
+    
+        std::vector<Eigen::Vector3f> samples;
+    
+        Eigen::Vector3f dir = feature - camera;
+
+        float len = dir.norm();
+
+        if(len < 0.1f){
+            return samples;
+        }
+
+        dir.normalize();
+        
+        if(free_space_sampling_step_<=0.0f){
+            return samples;
+        }
+
+        const float endpoint_clearance=std::max(
+            0.0f,free_space_feature_endpoint_clearance_);
+        const float maximum_sample_distance=len-endpoint_clearance;
+        if(maximum_sample_distance<0.0f) return samples;
+
+        // Sample at a fixed interval while the remaining ray distance to the
+        // endpoint feature is at least the configured clearance.
+        for(float d=0.0f;d<=maximum_sample_distance;){
+            const Eigen::Vector3f sample = camera + dir * d;
+            if(sample.z() >= minimum_free_space_world_z_ &&
+               sample.z() <= max_free_space_world_z_){
+                samples.push_back(sample);
+            }
+
+            d+=free_space_sampling_step_;
+        }
+
+        return samples;
+    }
+
+};
+
+
+
+int main(int argc, char** argv)
+{
+    ros::init(argc, argv, "gng_mapper");
+
+    ros::NodeHandle nh;
+
+    GNGMapper mapper(nh);
+
+    ROS_INFO("GNG Mapper Started");
+
+    ros::spin();
+
+    mapper.saveOnShutdown();
+
+    return 0;
+}

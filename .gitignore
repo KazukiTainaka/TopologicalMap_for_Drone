@@ -1,0 +1,16 @@
+# Ignore everything by default
+*
+
+# Keep repository-level files
+!.gitignore
+!README.md
+
+# Enter src, but ignore its packages by default
+!src/
+src/*
+
+# Keep only the two developed ROS packages
+!src/gng_mapper/
+!src/gng_mapper/**
+!src/gng_astar_controller/
+!src/gng_astar_controller/**
