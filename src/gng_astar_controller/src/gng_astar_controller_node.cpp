@@ -6,6 +6,7 @@
 #include <geometry_msgs/Twist.h>
 #include <geometry_msgs/Vector3Stamped.h>
 #include <gng_mapper/ExplorationGoal.h>
+#include <gng_mapper/HierarchicalMapState.h>
 #include <gng_mapper/TopologicalGraph.h>
 #include <nav_msgs/Odometry.h>
 #include <std_msgs/Int64.h>
@@ -59,12 +60,10 @@ public:
     }
     node_started_at_=ros::Time::now();
 
-    meso_sub_ = nh_.subscribe("/gng_mapper/meso_graph", 1,
-        &GngAStarController::mesoCallback, this);
+    map_state_sub_ = nh_.subscribe("/gng_mapper/hierarchical_map_state", 1,
+        &GngAStarController::mapStateCallback, this);
     micro_sub_ = nh_.subscribe("/gng_mapper/micro_graph", 1,
         &GngAStarController::microCallback, this);
-    goal_sub_ = nh_.subscribe("/gng_mapper/most_unexplored_meso_node", 1,
-        &GngAStarController::goalCallback, this);
     odom_sub_ = nh_.subscribe("/run_subscribe_msckf/odomimu", 10,
         &GngAStarController::odomCallback, this);
     camera_pose_sub_ = nh_.subscribe("/gng_mapper/current_camera_pose", 10,
@@ -112,9 +111,8 @@ private:
   };
 
   ros::NodeHandle nh_;  // ROS通信ハンドル
-  ros::Subscriber meso_sub_;  // メソ層グラフの購読
+  ros::Subscriber map_state_sub_;  // メソ層グラフ・探索目標の同期状態購読
   ros::Subscriber micro_sub_;  // マイクロ層グラフの購読
-  ros::Subscriber goal_sub_;  // 探索目標の購読
   ros::Subscriber odom_sub_;  // Open-VINS odometryの購読
   ros::Subscriber camera_pose_sub_;  // 現在カメラ姿勢の購読
   ros::Subscriber connectivity_recovery_direction_sub_;  // 低連結時の安全レイ方向購読
@@ -131,6 +129,7 @@ private:
   gng_mapper::TopologicalGraph meso_graph_;  // 最新のメソ層グラフ
   gng_mapper::TopologicalGraph micro_graph_;  // 最新のマイクロ層グラフ
   gng_mapper::ExplorationGoal goal_;  // 最新の探索目標
+  uint64_t latest_map_state_revision_ = 0;  // 最新同期状態の更新番号
   geometry_msgs::PoseStamped camera_pose_;  // 制御に使う現在カメラ姿勢
   bool have_meso_ = false;  // メソ層グラフを受信済みか
   bool have_goal_ = false;  // 探索目標を受信済みか
@@ -142,6 +141,7 @@ private:
   ros::Time connectivity_recovery_started_at_;  // 現在の往復動作開始時刻
   ros::Time waiting_rotation_started_at_;  // 経路待機の間欠旋回開始時刻
   ros::Time kinematic_recovery_started_at_;  // 停滞復旧の間欠旋回開始時刻
+  ros::Time in_place_rotation_started_at_;  // 共通その場旋回周期の開始時刻
   ros::Time meso_received_at_;  // メソ層グラフの最終受信時刻
   ros::Time goal_received_at_;  // 探索目標の最終受信時刻
   ros::Time odom_received_at_;  // odometryの最終受信時刻
@@ -158,6 +158,14 @@ private:
   ros::Time zero_command_started_at_;  // 全成分ゼロ指令が始まった時刻
   bool go_home_active_=false;  // global原点への帰還中か
   bool go_home_completed_=false;  // global原点への帰還を完了したか
+  struct ApproachProgress {
+    geometry_msgs::Point target;  // 誤差を監視している位置目標
+    double previous_error=0.0;  // 直前制御時刻の三次元位置誤差[m]
+    bool valid=false;  // 直前誤差を保持しているか
+  };
+  ApproachProgress rotate_waypoint_progress_;  // rotate_and_goのウェイポイント接近状態
+  ApproachProgress pid_waypoint_progress_;  // PIDの中間ウェイポイント接近状態
+  ApproachProgress final_goal_progress_;  // 最終・局所目標への接近状態
   std::vector<gng_mapper::GraphNode> path_;  // 採用したグラフノード列
   std::vector<geometry_msgs::Pose> smoothed_path_;  // 補間・平滑化後の追従経路
   std::vector<geometry_msgs::Pose> previous_smoothed_path_;  // 直前に追従していた退避用経路
@@ -236,7 +244,6 @@ private:
   double gentle_turn_reference_resolution_ = 0.1;  // 基準円弧の生成間隔[m]
   int gentle_turn_smoothing_iterations_ = 2;  // gentle_turn経路平滑化回数
   double local_step_forward_half_angle_ = 0.7853981633974483;  // local_step候補の前方半角45度[rad]
-  double local_step_min_node_distance_ = 0.5;  // local_step候補の最小距離（以上）[m]
   double local_step_max_node_distance_ = 3.0;  // local_step候補の最大距離（以下）[m]
   double local_step_direct_goal_distance_ = 3.0;  // 最終目標へ直接A*を行う距離閾値[m]
   double local_step_direct_goal_half_angle_ = 1.570796326795;  // 直接A*を許可する前方半角[rad]
@@ -384,23 +391,37 @@ private:
     return q;
   }
 
-  void mesoCallback(const gng_mapper::TopologicalGraph::ConstPtr& msg){
-    meso_graph_=*msg; have_meso_=true; meso_received_at_=ros::Time::now();
-  }
   void microCallback(const gng_mapper::TopologicalGraph::ConstPtr& msg){
     micro_graph_=*msg;
   }
-  void goalCallback(const gng_mapper::ExplorationGoal::ConstPtr& msg){
+  void mapStateCallback(
+      const gng_mapper::HierarchicalMapState::ConstPtr& msg){
+    const ros::Time received_at=ros::Time::now();
+    meso_graph_=msg->meso_graph;
+    have_meso_=true;
+    meso_received_at_=received_at;
+    latest_map_state_revision_=msg->revision;
+
+    if(!msg->has_exploration_goal){
+      have_goal_=false;
+      goal_received_at_=received_at;
+      return;
+    }
+
+    const auto& synchronized_goal=msg->exploration_goal;
     const bool changed=!have_goal_ ||
-        msg->meso_node_id!=goal_.meso_node_id ||
-        msg->has_intermediate_yaw!=goal_.has_intermediate_yaw ||
-        (msg->has_intermediate_yaw && std::abs(normalizeAngle(
-            msg->intermediate_yaw-goal_.intermediate_yaw))>1.0e-6);
+        synchronized_goal.meso_node_id!=goal_.meso_node_id ||
+        synchronized_goal.has_intermediate_yaw!=goal_.has_intermediate_yaw ||
+        (synchronized_goal.has_intermediate_yaw &&
+         std::abs(normalizeAngle(synchronized_goal.intermediate_yaw-
+             goal_.intermediate_yaw))>1.0e-6);
     if(changed){
       path_planning_wait_started_at_=ros::Time();
       intermediate_goal_yaw_completed_=false;
     }
-    goal_=*msg; have_goal_=true; goal_received_at_=ros::Time::now();
+    goal_=synchronized_goal;
+    have_goal_=true;
+    goal_received_at_=received_at;
   }
   void odomCallback(const nav_msgs::Odometry::ConstPtr& msg){
     (void)msg;
@@ -483,23 +504,62 @@ private:
         (now-node_started_at_).toSec()<exploration_start_delay_;
   }
 
-  bool intermittentRotationOn(const ros::Time& now,
-                              const ros::Time& started_at) const {
-    if(started_at.isZero()) return true;
-    const double on=std::max(0.0,intermittent_rotation_on_duration_);
-    const double stop=std::max(0.0,intermittent_rotation_stop_duration_);
-    const double period=on+stop;
-    if(period<=1.0e-9) return false;
-    const double elapsed=std::max(0.0,(now-started_at).toSec());
-    return std::fmod(elapsed,period)<on;
+  bool positionReachedAfterConvergence(
+      const geometry_msgs::Point& target,double error,
+      ApproachProgress& progress){
+    const bool same_target=progress.valid &&
+        distance3D(progress.target,target)<=1.0e-6;
+    if(!same_target){
+      progress.target=target;
+      progress.previous_error=error;
+      progress.valid=true;
+      // A newly assigned target has no previous-time error for comparison.
+      // Observe it for one control period before declaring arrival.
+      return false;
+    }
+    const bool decreasing=error+1.0e-4<progress.previous_error;
+    progress.previous_error=error;
+    return error<=waypoint_tolerance_ && !decreasing;
+  }
+
+  geometry_msgs::Twist applyIntermittentInPlaceRotation(
+      const geometry_msgs::Twist& requested,const ros::Time& now){
+    geometry_msgs::Twist output=requested;
+    const bool translation_zero=
+        std::abs(output.linear.x)<1.0e-9 &&
+        std::abs(output.linear.y)<1.0e-9 &&
+        std::abs(output.linear.z)<1.0e-9;
+    const bool rotation_nonzero=
+        std::abs(output.angular.x)>=1.0e-9 ||
+        std::abs(output.angular.y)>=1.0e-9 ||
+        std::abs(output.angular.z)>=1.0e-9;
+    if(!translation_zero || !rotation_nonzero){
+      in_place_rotation_started_at_=ros::Time();
+      return output;
+    }
+    if(in_place_rotation_started_at_.isZero())
+      in_place_rotation_started_at_=now;
+    const double rotate_duration=
+        std::max(0.0,intermittent_rotation_on_duration_);
+    const double stop_duration=
+        std::max(0.0,intermittent_rotation_stop_duration_);
+    const double period=rotate_duration+stop_duration;
+    const double elapsed=std::max(
+        0.0,(now-in_place_rotation_started_at_).toSec());
+    if(period<=1.0e-9 ||
+       std::fmod(elapsed,period)>=rotate_duration){
+      output.angular.x=0.0;
+      output.angular.y=0.0;
+      output.angular.z=0.0;
+    }
+    return output;
   }
 
   void preserveCurrentPathAsPrevious(){
     if(smoothed_path_.size()>=2) previous_smoothed_path_=smoothed_path_;
   }
 
-  bool waitingBacktrackCommand(const ros::Time& now,
-                               geometry_msgs::Twist& command) const {
+  bool waitingBacktrackCommand(geometry_msgs::Twist& command) const {
     if(previous_smoothed_path_.size()<2 ||
        !have_camera_pose_ || waiting_rotation_started_at_.isZero())
       return false;
@@ -554,10 +614,9 @@ private:
       accumulated+=length;
     }
 
-    // Preserve the requested 2 s motion / 3 s stop waiting cycle.
-    // During its motion phase, face along the old path's forward tangent and
-    // use negative linear.x so the vehicle retraces that path backwards.
-    if(!intermittentRotationOn(now,waiting_rotation_started_at_)) return true;
+    // Face along the old path's forward tangent and use negative linear.x so
+    // the vehicle retraces that path backwards. Pure in-place rotation is
+    // gated centrally by applyIntermittentInPlaceRotation().
     const double dx=target.x-current.x;
     const double dy=target.y-current.y;
     const double dz=target.z-current.z;
@@ -772,7 +831,8 @@ private:
   }
 
   void publishCommand(const geometry_msgs::Twist& command,bool immediate=false){
-    latest_command_=command;
+    latest_command_=applyIntermittentInPlaceRotation(
+        command,ros::Time::now());
     if(immediate && std::abs(command.linear.x)<1e-9){
       filtered_linear_x_=0.0;
       filtered_linear_x_initialized_=false;
@@ -1086,45 +1146,86 @@ private:
     for(const auto& node : meso_graph_.nodes) nodes.emplace(node.id,node);
     if(nodes.empty()) return false;
 
-    Adjacency adjacency;
-    for(const auto& edge : meso_graph_.edges){
-      if(!nodes.count(edge.from_id) || !nodes.count(edge.to_id)) continue;
-      adjacency[edge.from_id].push_back({edge.to_id,edge.cost});
-      adjacency[edge.to_id].push_back({edge.from_id,edge.cost});
-    }
-
     geometry_msgs::Point origin;
-    const int64_t start=nearest(nodes,camera_pose_.pose.position);
-    const int64_t home_anchor=nearest(nodes,origin);
-    if(start<0 || home_anchor<0) return false;
-    const std::vector<int64_t> graph_path=
-        findMesoPath(start,home_anchor,nodes,adjacency);
-    if(graph_path.empty()){
-      ROS_WARN_THROTTLE(2.0,
-          "go_home_when_stopped: no meso path reaches the node nearest "
-          "the global origin; retrying after the graph updates");
-      return false;
+    const geometry_msgs::Point& current=camera_pose_.pose.position;
+    const double current_yaw=cameraForwardYaw(
+        camera_pose_.pose.orientation);
+    const int64_t start=nearest(nodes,current);
+    if(start<0) return false;
+
+    const double origin_distance=distance3D(current,origin);
+    const double origin_dx=origin.x-current.x;
+    const double origin_dy=origin.y-current.y;
+    const double origin_planar_distance=std::hypot(origin_dx,origin_dy);
+    const bool origin_in_front=origin_planar_distance<=1.0e-9 ||
+        std::abs(normalizeAngle(
+            std::atan2(origin_dy,origin_dx)-current_yaw))<=
+            std::max(0.0,std::min(
+                3.14159265358979323846,
+                local_step_direct_goal_half_angle_));
+    const bool direct_home=
+        origin_distance<=std::max(0.0,local_step_direct_goal_distance_) &&
+        origin_in_front;
+
+    gng_mapper::GraphNode target;
+    if(direct_home){
+      target.id=-1;
+      target.parent_id=-1;
+      target.pose.position=origin;
+    }else{
+      const double half_angle=std::max(0.0,std::min(
+          3.14159265358979323846,local_step_forward_half_angle_));
+      const double maximum_distance=std::max(
+          0.0,local_step_max_node_distance_);
+      const gng_mapper::GraphNode* subgoal=nullptr;
+      double best_origin_distance=std::numeric_limits<double>::infinity();
+      for(const auto& item : nodes){
+        const auto& node=item.second;
+        if(node.id==start) continue;
+        const double distance=distance3D(current,node.pose.position);
+        if(distance<=1.0e-6 || distance>maximum_distance+1.0e-9)
+          continue;
+        const double dx=node.pose.position.x-current.x;
+        const double dy=node.pose.position.y-current.y;
+        if(std::hypot(dx,dy)<=1.0e-9) continue;
+        if(std::abs(normalizeAngle(std::atan2(dy,dx)-current_yaw))>
+           half_angle) continue;
+        const double candidate_origin_distance=
+            distance3D(node.pose.position,origin);
+        if(candidate_origin_distance>=origin_distance-1.0e-6) continue;
+        if(subgoal==nullptr ||
+           candidate_origin_distance<best_origin_distance-1.0e-9 ||
+           (std::abs(candidate_origin_distance-best_origin_distance)<=1.0e-9 &&
+            node.id<subgoal->id)){
+          subgoal=&node;
+          best_origin_distance=candidate_origin_distance;
+        }
+      }
+      if(subgoal==nullptr){
+        enterLocalStepSearchRotation();
+        ROS_WARN_THROTTLE(2.0,
+            "go_home_when_stopped: no forward local-step meso subgoal; "
+            "continuing search rotation");
+        return false;
+      }
+      target=*subgoal;
     }
 
     preserveCurrentPathAsPrevious();
     path_.clear();
-    for(const int64_t id : graph_path) path_.push_back(nodes.at(id));
+    gng_mapper::GraphNode entry=nodes.at(start);
+    const double edge_yaw=std::atan2(
+        target.pose.position.y-entry.pose.position.y,
+        target.pose.position.x-entry.pose.position.x);
+    entry.pose.orientation=quaternionFromYaw(edge_yaw);
+    target.pose.orientation=direct_home
+        ?quaternionFromYaw(current_yaw):quaternionFromYaw(edge_yaw);
+    path_.push_back(entry);
+    path_.push_back(target);
 
-    gng_mapper::GraphNode home;
-    home.id=-1;
-    home.parent_id=-1;
-    home.pose.position=origin;
-    home.pose.orientation=quaternionFromYaw(
-        cameraForwardYaw(camera_pose_.pose.orientation));
-    if(path_.empty() ||
-       distance3D(path_.back().pose.position,origin)>1.0e-6)
-      path_.push_back(home);
-    else
-      path_.back().pose.orientation=home.pose.orientation;
-
-    mission_meso_goal_id_=home_anchor;
-    travelling_to_meso_goal_=false;
-    local_step_final_subgoal_=true;
+    mission_meso_goal_id_=direct_home?start:target.id;
+    travelling_to_meso_goal_=true;
+    local_step_final_subgoal_=direct_home;
     local_step_search_rotation_=false;
     local_step_planning_start_id_=start;
     target_micro_sequence_.clear();
@@ -1134,8 +1235,7 @@ private:
     waypoint_=smoothed_path_.size()>1?1:0;
     rotate_and_go_target_index_=0;
     rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
-    rotate_and_go_travel_yaw_=
-        cameraForwardYaw(camera_pose_.pose.orientation);
+    rotate_and_go_travel_yaw_=current_yaw;
     resetPid();
     path_planning_wait_started_at_=ros::Time();
     navigation_state_=NavigationState::FOLLOWING;
@@ -1143,8 +1243,12 @@ private:
     publishMesoPathIds();
     publishPathMarker();
     publishReferencePathMarker(true);
-    ROS_WARN_STREAM("go_home_when_stopped: planned return path via meso "
-        "node " << home_anchor << " to global origin [0, 0, 0]");
+    if(direct_home)
+      ROS_WARN("go_home_when_stopped: planned the final local step to "
+               "global origin [0, 0, 0]");
+    else
+      ROS_WARN_STREAM("go_home_when_stopped: planned local meso subgoal "
+          << target.id << " toward global origin");
     return true;
   }
 
@@ -1442,9 +1546,7 @@ private:
 
     const double half_angle=std::max(0.0,
         std::min(3.14159265358979323846,local_step_forward_half_angle_));
-    const double minimum_distance=std::max(0.0,local_step_min_node_distance_);
-    const double maximum_distance=std::max(
-        minimum_distance,local_step_max_node_distance_);
+    const double maximum_distance=std::max(0.0,local_step_max_node_distance_);
 
     // The local-step start is the meso node nearest to the current pose.
     // Subgoal candidates are selected geometrically from all meso nodes;
@@ -1461,8 +1563,7 @@ private:
       const auto& node=item.second;
       if(node.id==local_start_id) continue;
       const double distance=distance3D(current,node.pose.position);
-      if(distance+1.0e-9<minimum_distance ||
-         distance>maximum_distance+1.0e-9) continue;
+      if(distance<=1.0e-6 || distance>maximum_distance+1.0e-9) continue;
       const double dx=node.pose.position.x-current.x;
       const double dy=node.pose.position.y-current.y;
       if(std::hypot(dx,dy)<=1.0e-9) continue;
@@ -1859,6 +1960,8 @@ private:
     const bool final_target=target_index+1>=path_.size();
     const geometry_msgs::Pose& target=path_[target_index].pose;
     const double position_error=distance3D(current,target.position);
+    const bool position_reached=positionReachedAfterConvergence(
+        target.position,position_error,rotate_waypoint_progress_);
     const auto finalYawPhase=[&](){
       return goal_.has_intermediate_yaw &&
              !intermediate_goal_yaw_completed_
@@ -1897,7 +2000,7 @@ private:
     // If the selected start node already contains the vehicle, regard it as
     // reached and perform the required turn toward the following node.
     if(rotate_and_go_phase_==RotateAndGoPhase::ROTATE_TO_TARGET &&
-       position_error<=waypoint_tolerance_){
+       position_reached){
       rotate_and_go_phase_=final_target
         ?finalYawPhase()
           :RotateAndGoPhase::ROTATE_TO_NEXT;
@@ -1921,7 +2024,7 @@ private:
     }
 
     if(rotate_and_go_phase_==RotateAndGoPhase::GO_TO_TARGET){
-      if(position_error<=waypoint_tolerance_){
+      if(position_reached){
         rotate_and_go_phase_=final_target
             ?finalYawPhase()
             :RotateAndGoPhase::ROTATE_TO_NEXT;
@@ -1965,7 +2068,7 @@ private:
         else if(absolute_yaw_error<=
                 std::max(0.0,rotate_and_go_forward_stop_yaw_))
           staged_forward_speed=rotate_and_go_slow_forward_speed_;
-        command.linear.x=planar_distance>waypoint_tolerance_
+        command.linear.x=planar_distance>1.0e-6
             ?std::min(max_linear_speed_,
                 std::max(0.0,staged_forward_speed)):0.0;
         command.linear.y=0.0;
@@ -1973,7 +2076,7 @@ private:
             std::max(0.0,rotate_and_go_vertical_speed_));
         command.linear.z=absolute_yaw_error<=
                 std::max(0.0,rotate_and_go_forward_stop_yaw_) &&
-            std::abs(z_error)>waypoint_tolerance_
+            std::abs(z_error)>1.0e-6
             ?(z_error>0.0?fixed_vertical_speed:-fixed_vertical_speed)
             :0.0;
         const double yaw_rate=stagedYawRate(absolute_yaw_error);
@@ -2020,7 +2123,7 @@ private:
     // The vehicle may drift outside the position tolerance after entering
     // ROTATE_TO_FINAL_YAW. Correct the final position first instead of
     // remaining stopped with an already-small final-yaw error.
-    if(position_error>waypoint_tolerance_){
+    if(!position_reached){
       const double dx=target.position.x-current.x;
       const double dy=target.position.y-current.y;
       const double planar_distance=std::hypot(dx,dy);
@@ -2031,7 +2134,7 @@ private:
       const double yaw_rate=stagedYawRate(absolute_yaw_error);
       command.angular.z=yaw_error>=0.0?yaw_rate:-yaw_rate;
       command.linear.x=
-          planar_distance>waypoint_tolerance_ &&
+          planar_distance>1.0e-6 &&
           absolute_yaw_error<=
               std::max(0.0,rotate_and_go_forward_stop_yaw_)
           ?std::min(max_linear_speed_,
@@ -2039,7 +2142,7 @@ private:
           :0.0;
       const double z_error=target.position.z-current.z;
       command.linear.z=
-          std::abs(z_error)>waypoint_tolerance_ &&
+          std::abs(z_error)>1.0e-6 &&
           absolute_yaw_error<=
               std::max(0.0,rotate_and_go_forward_stop_yaw_)
           ?(z_error>0.0?1.0:-1.0)*std::min(max_linear_speed_,
@@ -2086,8 +2189,7 @@ private:
     if(kinematic_recovery_active_){
       waiting_rotation_started_at_=ros::Time();
       geometry_msgs::Twist command;
-      if(intermittentRotationOn(now,kinematic_recovery_started_at_))
-        command.angular.z=std::max(0.0,kinematic_recovery_yaw_rate_);
+      command.angular.z=std::max(0.0,kinematic_recovery_yaw_rate_);
       publishCommand(command);
       return;
     }
@@ -2108,8 +2210,7 @@ private:
             connectivity_recovery_direction_.x);
         yaw_error=normalizeAngle(desired_yaw-
             cameraForwardYaw(camera_pose_.pose.orientation));
-        if(std::abs(yaw_error)>=std::max(0.0,yaw_command_deadband_) &&
-           intermittentRotationOn(now,connectivity_recovery_started_at_)){
+        if(std::abs(yaw_error)>=std::max(0.0,yaw_command_deadband_)){
           const double yaw_rate=std::min(max_yaw_rate_,
               std::max(0.0,connectivity_recovery_yaw_rate_));
           command.angular.z=yaw_error>0.0?yaw_rate:-yaw_rate;
@@ -2140,26 +2241,13 @@ private:
     }
     const geometry_msgs::Point current=camera_pose_.pose.position;
     const double current_yaw=cameraForwardYaw(camera_pose_.pose.orientation);
-    if(meso_path_planning_mode_=="local_step" &&
-       local_step_search_rotation_){
-      if(waiting_rotation_started_at_.isZero())
-        waiting_rotation_started_at_=now;
+    if(local_step_search_rotation_){
       geometry_msgs::Twist command;
-      if(waitingBacktrackCommand(now,command)){
-        publishCommand(command);
-        return;
-      }
-      const double dx=goal_.pose.position.x-current.x;
-      const double dy=goal_.pose.position.y-current.y;
-      if(std::hypot(dx,dy)>1.0e-9){
-        const double yaw_error=normalizeAngle(std::atan2(dy,dx)-current_yaw);
-        if(std::abs(yaw_error)>=std::max(0.0,yaw_command_deadband_) &&
-           intermittentRotationOn(now,waiting_rotation_started_at_)){
-          const double rate=std::min(max_yaw_rate_,
-              std::max(0.0,local_step_search_yaw_rate_));
-          command.angular.z=yaw_error>0.0?rate:-rate;
-        }
-      }
+      // A missing local-step candidate means that another viewing direction
+      // must be searched. Rotate continuously in a fixed direction instead
+      // of stopping at, or steering toward, the final-goal bearing.
+      command.angular.z=std::min(max_yaw_rate_,
+          std::max(0.0,local_step_search_yaw_rate_));
       publishCommand(command);
       return;
     }
@@ -2168,19 +2256,20 @@ private:
       if(waiting_rotation_started_at_.isZero())
         waiting_rotation_started_at_=now;
       geometry_msgs::Twist waiting_command;
-      if(waitingBacktrackCommand(now,waiting_command)){
+      if(waitingBacktrackCommand(waiting_command)){
         publishCommand(waiting_command);
         return;
       }
-      if(intermittentRotationOn(now,waiting_rotation_started_at_))
-        waiting_command.angular.z=std::max(-max_yaw_rate_,std::min(
-            max_yaw_rate_,waiting_yaw_rate_));
+      waiting_command.angular.z=std::max(-max_yaw_rate_,std::min(
+          max_yaw_rate_,waiting_yaw_rate_));
       publishCommand(waiting_command);return;
     }
     waiting_rotation_started_at_=ros::Time();
     const geometry_msgs::Pose& goal_pose=smoothed_path_.back();
     const double goal_position_error=distance3D(current,goal_pose.position);
-    if(go_home_active_ && goal_position_error<=waypoint_tolerance_){
+    const bool goal_position_reached=positionReachedAfterConvergence(
+        goal_pose.position,goal_position_error,final_goal_progress_);
+    if(go_home_active_ && goal_position_reached){
       geometry_msgs::Twist command;
       finishMesoGoal(now,command);
       publishCommand(command,true);
@@ -2192,7 +2281,7 @@ private:
     last_control_time_=now;
     if(meso_path_planning_mode_=="local_step" &&
        !local_step_final_subgoal_ &&
-       goal_position_error<=waypoint_tolerance_){
+       goal_position_reached){
       geometry_msgs::Twist command;
       finishLocalStep(command);
       publishCommand(command);
@@ -2203,8 +2292,10 @@ private:
       return;
     }
     while(waypoint_+1<smoothed_path_.size() &&
-          distance3D(current,smoothed_path_[waypoint_].position)
-              <=waypoint_tolerance_){
+          positionReachedAfterConvergence(
+              smoothed_path_[waypoint_].position,
+              distance3D(current,smoothed_path_[waypoint_].position),
+              pid_waypoint_progress_)){
       ++waypoint_;
       resetPid();
       last_control_time_=now;
@@ -2226,7 +2317,7 @@ private:
     const bool final_waypoint=waypoint_+1>=smoothed_path_.size();
     geometry_msgs::Twist command;
     double yaw_error=0.0;
-    if(!final_waypoint||goal_position_error>waypoint_tolerance_){
+    if(!final_waypoint||!goal_position_reached){
       const double dx=target_pose.position.x-current.x;
       const double dy=target_pose.position.y-current.y;
       const double body_x=std::cos(current_yaw)*dx+std::sin(current_yaw)*dy;
@@ -2279,7 +2370,7 @@ private:
         (!goal_.has_intermediate_yaw || intermediate_goal_yaw_completed_) &&
         yawDifference(current_yaw,yawOf(goal_pose.orientation))<=
         goal_yaw_tolerance_;
-    if(goal_position_error<=waypoint_tolerance_&&goal_attitude_reached){
+    if(goal_position_reached&&goal_attitude_reached){
       finishMesoGoal(now,command);
     }
     publishCommand(command);

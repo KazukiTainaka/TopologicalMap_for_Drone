@@ -1,0 +1,5 @@
+std_msgs/Header header
+uint64 revision
+gng_mapper/TopologicalGraph meso_graph
+bool has_exploration_goal
+gng_mapper/ExplorationGoal exploration_goal

@@ -56,7 +56,7 @@ find_package(OpenCV REQUIRED COMPONENTS core imgproc video)
 ##   * add every package in MSG_DEP_SET to generate_messages(DEPENDENCIES ...)
 
 ## Generate messages in the 'msg' folder
-add_message_files(FILES GraphNode.msg GraphEdge.msg TopologicalGraph.msg ExplorationGoal.msg)
+add_message_files(FILES GraphNode.msg GraphEdge.msg TopologicalGraph.msg ExplorationGoal.msg HierarchicalMapState.msg)
 
 ## Generate services in the 'srv' folder
 # add_service_files(

@@ -2,6 +2,7 @@
 #include "gng_mapper/GrowingNeuralGas.hpp"
 #include <gng_mapper/TopologicalGraph.h>
 #include <gng_mapper/ExplorationGoal.h>
+#include <gng_mapper/HierarchicalMapState.h>
 #include <geometry_msgs/PoseStamped.h>
 #include <geometry_msgs/Vector3Stamped.h>
 #include <nav_msgs/Odometry.h>
@@ -53,7 +54,7 @@ public:
             static_cast<uint32_t>(std::max(meso_stable_observation_count_, 0)),
             static_cast<uint32_t>(std::max(meso_fixed_observation_count_, 0)),
             meso_stable_learning_scale_, meso_fixed_learning_scale_);
-        if(!load_map_on_startup_ || !loadMapState()) initializeMacroLayer();
+        if(!save_map_ || !loadMapState()) initializeMacroLayer();
         odom_sub_ =
             nh.subscribe(
                 "/run_subscribe_msckf/odomimu",
@@ -107,6 +108,9 @@ public:
                 "/gng_mapper/micro_graph_nodes_marker", 1, true);
         exploration_goal_pub_ = nh.advertise<gng_mapper::ExplorationGoal>(
             "/gng_mapper/most_unexplored_meso_node", 1);
+        hierarchical_map_state_pub_ =
+            nh.advertise<gng_mapper::HierarchicalMapState>(
+                "/gng_mapper/hierarchical_map_state", 1, true);
         meso_nodes_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
             "/gng_mapper/meso_graph_nodes_marker", 1);
         meso_edges_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
@@ -122,12 +126,6 @@ public:
             "/gng_mapper/meso_goal_marker", 1);
         keyframe_marker_pub_ = nh.advertise<visualization_msgs::Marker>(
             "/gng_mapper/keyframe_pose_markers", 1, true);
-#if 0
-        // Disabled image-edge visualization publisher. Keep the topic name
-        // here so the previous interface can be restored if needed.
-        camera_edge_image_pub_ = nh.advertise<sensor_msgs::Image>(
-            "/gng_mapper/camera_edge_image", 1);
-#endif
         current_camera_pose_pub_ = nh.advertise<geometry_msgs::PoseStamped>(
             "/gng_mapper/current_camera_pose", 1);
         connectivity_recovery_direction_pub_ =
@@ -178,6 +176,7 @@ private:
     ros::Publisher micro_graph_pub_;  // 初回撮影姿勢micro層の配信
     ros::Publisher micro_nodes_marker_pub_;  // micro撮影位置姿勢の矢印Marker配信
     ros::Publisher exploration_goal_pub_;  // 未探索メソ層目標の配信
+    ros::Publisher hierarchical_map_state_pub_;  // メソ層グラフ・目標の同期状態配信
     ros::Publisher meso_nodes_marker_pub_;  // メソ層ノードMarkerの配信
     ros::Publisher meso_edges_marker_pub_;  // メソ層エッジMarkerの配信
     ros::Publisher macro_nodes_marker_pub_;  // マクロ層ノードMarkerの配信
@@ -185,9 +184,6 @@ private:
     ros::Publisher macro_keyframe_count_marker_pub_;  // マクロ層キーフレーム枚数文字の配信
     ros::Publisher exploration_goal_marker_pub_;  // 選択目標Markerの配信
     ros::Publisher keyframe_marker_pub_;  // キーフレーム姿勢Markerの配信
-#if 0
-    ros::Publisher camera_edge_image_pub_;  // RViz用Canny二値エッジ画像の配信（無効）
-#endif
     ros::Publisher current_camera_pose_pub_;  // 現在カメラ姿勢の配信
     ros::Publisher connectivity_recovery_direction_pub_;  // 低連結時の往復移動方向
     ros::Timer odometry_watchdog_timer_;  // odometry途絶監視タイマー
@@ -263,9 +259,7 @@ private:
     std::string map_state_file_ =
         "/home/kazuki/kalibr_ws/graph_archive/gng_topological_map_state.txt";  // 地図保存先
         // "/home/dev/Indoor_drone_slam/ubuntu/slam/third_party/tainaka_gng/gng_mapper/gng_topological_map_state.txt";  // 渡邉先生の環境でのパス
-    bool load_map_on_startup_ = true;  // 起動時に保存地図を復元するか
-    bool save_map_on_shutdown_ = true;  // Ctrl+C等の終了時に保存するか
-    bool save_map_on_completion_ = true;  // 全macro撮影完了時に保存するか
+    bool save_map_ = false;  // 保存地図の読込・終了時保存・探索完了時保存モード
     bool map_loaded_ = false;  // 保存地図を正常に復元済みか
     bool completion_map_saved_ = false;  // 現在の完了状態を保存済みか
     bool shutdown_map_save_attempted_ = false;  // 終了時保存を実行済みか
@@ -294,11 +288,6 @@ private:
     int keyframe_max_features_ = 400;  // 画像から検出する特徴点数上限
     float keyframe_marker_length_ = 0.5f;  // キーフレーム三角形の長さ[m]
     float keyframe_marker_width_ = 0.35f;  // キーフレーム三角形の幅[m]
-#if 0
-    double camera_edge_canny_low_threshold_ = 50.0;  // Canny下側閾値（無効）
-    double camera_edge_canny_high_threshold_ = 150.0;  // Canny上側閾値（無効）
-    int camera_edge_canny_aperture_size_ = 3;  // Canny Sobelカーネルサイズ（無効）
-#endif
     int meso_max_nodes_ = 300;  // メソ層GNGノード数上限
     double meso_node_limit_expansion_ratio_ = 0.90;  // 上限を拡張する使用率
     int meso_node_limit_increment_ = 100;  // 1回の上限拡張ノード数
@@ -338,6 +327,7 @@ private:
     ros::Time selected_meso_goal_since_;  // 現在目標を選択した時刻
     int64_t reached_meso_goal_id_ = -1;  // Controllerから通知された到達目標ID
     bool meso_goal_reached_pending_ = false;  // 目標更新待ちの到達通知があるか
+    uint64_t hierarchical_map_state_revision_ = 0;  // 同期状態の単調増加更新番号
     std::vector<int64_t> planned_meso_path_ids_;  // Controllerが採用中のメソ層経路ID列
 
     void reachedMesoGoalCallback(const std_msgs::Int64::ConstPtr& msg){
@@ -838,7 +828,7 @@ private:
     }
 
     void saveMapOnShutdown(){
-        if(shutdown_map_save_attempted_ || !save_map_on_shutdown_) return;
+        if(shutdown_map_save_attempted_ || !save_map_) return;
         shutdown_map_save_attempted_=true;
         std::cerr << "[gng_mapper] shutdown detected; saving topological map to "
                   << map_state_file_ << std::endl;
@@ -854,6 +844,7 @@ private:
     }
 
     bool saveMapState(const std::string& reason){
+        if(!save_map_) return false;
         std::vector<const GNG::NeuronNode<Eigen::Vector3f>*> active_nodes;
         for(const auto& node : gng_.nodes)
             if(node.id>=0) active_nodes.push_back(&node);
@@ -955,6 +946,7 @@ private:
     }
 
     bool loadMapState(){
+        if(!save_map_) return false;
         std::ifstream input(map_state_file_.c_str());
         if(!input) return false;
         ROS_INFO_STREAM("topological map file found; validating and loading: "
@@ -1146,7 +1138,7 @@ private:
     }
 
     void saveMapIfExplorationComplete(){
-        if(!save_map_on_completion_ || macro_nodes_.empty()) return;
+        if(!save_map_ || macro_nodes_.empty()) return;
         bool complete=true;
         for(const auto& macro : macro_nodes_){
             for(const uint32_t count : macro.keyframe_yaw_bin_counts){
@@ -1777,25 +1769,6 @@ private:
                 2.0, "Failed to convert keyframe image: " << exception.what());
             return;
         }
-
-#if 0
-        // Disabled Canny edge extraction. The RGB image remains subscribed
-        // below for optical-flow keyframe selection.
-        cv::Mat edge_image;
-        int aperture=std::max(3,camera_edge_canny_aperture_size_);
-        if(aperture%2==0) ++aperture;
-        aperture=std::min(aperture,7);
-        cv::Canny(
-            image->image,edge_image,
-            std::max(0.0,camera_edge_canny_low_threshold_),
-            std::max(camera_edge_canny_low_threshold_,
-                     camera_edge_canny_high_threshold_),
-            aperture,true);
-        camera_edge_image_pub_.publish(
-            cv_bridge::CvImage(
-                msg->header,sensor_msgs::image_encodings::MONO8,edge_image)
-                .toImageMsg());
-#endif
 
         if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_){
             // Open-VINSの位置姿勢出力より前に届いた画像は採用しない。
@@ -2463,6 +2436,11 @@ private:
         meso_graph_pub_.publish(meso);
         publishMacroGraph(stamp);
         publishMicroGraph(stamp);
+        gng_mapper::HierarchicalMapState synchronized_state;
+        synchronized_state.header=meso.header;
+        synchronized_state.revision=++hierarchical_map_state_revision_;
+        synchronized_state.meso_graph=meso;
+        synchronized_state.has_exploration_goal=false;
         if(least_id>=0){ gng_mapper::ExplorationGoal goal; goal.header=meso.header; goal.meso_node_id=least_id;
             for(const auto& n:meso.nodes) if(n.id==least_id){goal.pose=n.pose;break;}
             goal.pose.orientation.x=0.0; goal.pose.orientation.y=0.0;
@@ -2470,7 +2448,11 @@ private:
             goal.pose.orientation.w=std::cos(0.5f*selected_meso_goal_yaw_);
             goal.has_intermediate_yaw=selected_meso_goal_has_intermediate_yaw_;
             goal.intermediate_yaw=selected_meso_goal_intermediate_yaw_;
-            exploration_goal_pub_.publish(goal); }
+            exploration_goal_pub_.publish(goal);
+            synchronized_state.has_exploration_goal=true;
+            synchronized_state.exploration_goal=goal;
+        }
+        hierarchical_map_state_pub_.publish(synchronized_state);
         graph_cache_valid_=true;
         ROS_INFO_STREAM_THROTTLE(
             std::max(0.1,graph_node_count_log_period_),
