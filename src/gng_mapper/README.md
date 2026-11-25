@@ -104,9 +104,8 @@ Open-VINS特徴点は障害物点群と自由空間レイ生成へ渡す前に�
 記録した位置・姿勢は`/gng_mapper/micro_graph_nodes_marker`から、カメラ光軸方向を
 示すピンク色の小さな矢印としてlatched配信します。
 
-`/gng_mapper/macro_graph`はmacro層ノードとエッジを配信します。mesoグラフのエッジを
-直接・間接にたどって到達可能な同一連結成分内に所属mesoノードを持つmacro同士は、
-全組み合わせを相互にエッジ接続します。macro間距離だけに基づく接続は行いません。
+`/gng_mapper/macro_graph`はmacro層ノードを配信します。macro層エッジは生成せず、
+メッセージの`edges`は空です。meso層のエッジと到達可能性判定は維持します。
 
 ## Map persistence between flights
 
@@ -186,9 +185,8 @@ GNGのノード格納領域とエッジ行列を保持内容ごと動的に拡�
 検査に合格したSLAM三次元特徴点と線分との最近傍距離を評価します。
 `new_edge_obstacle_clearance=0.5 m`以内で障害物を1回検出したエッジを
 GNG内部から直ちに削除します。
-一度削除したエッジの状態は保持し、GNGが同じエッジを再生成しても、連続して
-`meso_edge_clear_confirmation_limit=5`回安全と確認されるまでは再接続を許可しません。
-これにより、一時的な特徴点ノイズによる切断と再接続の点滅を抑えます。
+一度削除されたエッジをGNGが再生成した場合は、最新の障害物点群で再検査します。
+障害物がなければ5回の安全確認を待たずに維持し、障害物があれば再び削除します。
 
 0.3 m以内への近接は10回連続で確認してから統合します。加えて、各連結成分を
 グラフ更新ごとに調べ、構成ノード数が現在の全有効mesoノード数の5%未満である
@@ -215,7 +213,7 @@ GNG内部から直ちに削除します。
 - `/gng_mapper/meso_graph_edges_marker`: メソ層エッジ（緑色の線）
 - `/gng_mapper/micro_graph_nodes_marker`: micro層撮影候補（ピンク色の矢印）
 - `/gng_mapper/macro_graph_nodes_marker`: マクロ層ノード（オレンジ色の球）
-- `/gng_mapper/macro_graph_edges_marker`: マクロ層エッジ（白色の線）
+- `/gng_mapper/macro_graph_edges_marker`: 旧macroエッジMarkerの削除通知のみ
 - `/gng_mapper/macro_keyframe_count_markers`: マクロ層ごとの撮影済み60度区画数（`撮影済み数/6`、オレンジ色の文字）
 - `/gng_mapper/meso_goal_marker`: 選択された目標メソ層ノード（赤色の球）
 - `/gng_mapper/keyframe_pose_markers`: キーフレーム位置姿勢（黄色の三角形）
@@ -246,3 +244,21 @@ RVizのFixed Frameを`global`に設定し、各トピックをMarker表示とし
 
 `keyframe_max_tracking_error_`の既定値は`15.0`です。小さくすると追跡成功判定が
 厳しくなります。並進距離、回転量、経過時間による登録条件は使用しません。
+# 保存地図を使う2回目の撮影飛行
+
+`include/gng_mapper/capture_mode.hpp` の `kSecondCaptureFlight` を
+`true` に変更し、`gng_mapper` と `gng_astar_controller` の両方を
+リビルドすると、両ノードが同時に保存地図モードになります。通常飛行に
+戻すときは `false` にして再ビルドしてください。保存地図のパスは両ノードの
+ソースで一致させる必要があります。このモードでは地図の更新・上書き保存は
+行いません。
+
+Controllerはmicro姿勢を最近傍mesoに対応付け、距離と旋回角を考慮した
+向き付きA*で区間費用を求め、集合動的計画法で全撮影姿勢の巡回順を
+厳密に最適化します。撮影姿勢数に対する計算時間とメモリは指数的に増えます。
+旋回角一覧は `/gng_astar_controller/capture_turn_angles` に配信します。
+
+原点への最後の接続は距離による制限を設けていません。最後のノードから原点への
+区間はグラフのエッジではなく、障害物との衝突安全性は保証されません。
+保存時と再飛行時のVIO座標系が一致している必要があります。地図の保存後に
+環境が変化していないか、低速・安全な環境で検証してください。
