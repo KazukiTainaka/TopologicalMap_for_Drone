@@ -48,6 +48,7 @@ public:
     GNGMapper(ros::NodeHandle& nh)
         : gng_(3)
     {
+        initializeDecisionLog();
         gng_.configure(
             meso_max_nodes_, meso_node_insertion_period_,
             meso_training_iterations_per_frame_, meso_winner_learning_rate_,
@@ -178,6 +179,18 @@ public:
 
 private:
 
+    // 起動時に一度だけ前回のログを消し、以降の記録は同じ実行内で追記する。
+    void initializeDecisionLog() const {
+        if(!log_decision_) return;
+        const std::string directory="/home/kazuki/kalibr_ws/gng_log";
+        if(!ensureDirectoryExists(directory)){
+            ROS_WARN_STREAM("Cannot create decision log directory: " << directory);
+            return;
+        }
+        std::ofstream output(decision_log_file_.c_str(),std::ios::out|std::ios::trunc);
+        if(!output) ROS_WARN_STREAM("Cannot initialize decision log: " << decision_log_file_);
+    }
+
     void logDecision(const std::string& message) const {
         if(!log_decision_) return;
         const std::string directory="/home/kazuki/kalibr_ws/gng_log";
@@ -284,7 +297,7 @@ private:
     std::string map_state_file_ =
         "/home/kazuki/kalibr_ws/graph_archive/gng_topological_map_state.txt";  // 地図保存先
         // "/home/dev/Indoor_drone_slam/ubuntu/slam/third_party/tainaka_gng/gng_mapper/gng_topological_map_state.txt";  // 渡邉先生の環境でのパス
-    bool save_map_ = false;  // 保存地図の読込・終了時保存・探索完了時保存モード
+    bool save_map_ = true;  // 保存地図の読込・終了時保存・探索完了時保存モード
     bool log_decision_ = true;  // 意思決定をgng_logへ保存するモード
     std::string decision_log_file_ =
         "/home/kazuki/kalibr_ws/gng_log/gng_mapper_decisions.txt";  // 意思決定ログ保存先
@@ -354,8 +367,7 @@ private:
     float selected_meso_goal_intermediate_yaw_ = 0.0f;  // 位置到達後に経由する未充足方向yaw[rad]
     bool selected_meso_goal_has_intermediate_yaw_ = false;  // 中間yawを配信するか
     ros::Time selected_meso_goal_since_;  // 現在目標を選択した時刻
-    int64_t reached_meso_goal_id_ = -1;  // Controllerから通知された到達目標ID
-    bool meso_goal_reached_pending_ = false;  // 目標更新待ちの到達通知があるか
+    bool publish_empty_goal_once_ = false;  // 到達直後に目標なし状態を先に配信する
     bool force_goal_reselection_ = false;  // Controllerからの最優先目標再検討要求
     bool connectivity_recovery_logged_active_ = false;  // 低連結復旧モードのログ済み状態
     uint64_t hierarchical_map_state_revision_ = 0;  // 同期状態の単調増加更新番号
@@ -363,11 +375,21 @@ private:
 
     void reachedMesoGoalCallback(const std_msgs::Int64::ConstPtr& msg){
         if(gng_capture_mode::kSecondCaptureFlight) return;
-        reached_meso_goal_id_ = msg->data;
-        meso_goal_reached_pending_ = true;
+        if(selected_meso_goal_id_<0 || msg->data!=selected_meso_goal_id_){
+            logDecision("ignored stale goal arrival notification: meso_id="+
+                std::to_string(msg->data));
+            return;
+        }
+        selected_meso_goal_id_=-1;
+        selected_meso_goal_yaw_=0.0f;
+        selected_meso_goal_intermediate_yaw_=0.0f;
+        selected_meso_goal_has_intermediate_yaw_=false;
+        publish_empty_goal_once_=true;
         logDecision("goal arrival notification received: meso_id="+
             std::to_string(msg->data)+
-            "; select a replacement goal at the next graph update");
+            "; clear goal immediately and publish goal-less state before reselection");
+        if(pose_received_ && extrinsic_received_ && !odometry_timed_out_)
+            publishHierarchicalGraphs(ros::Time::now());
     }
 
     std::size_t activeMesoNodeCount() const {
@@ -1103,8 +1125,6 @@ private:
         selected_meso_goal_yaw_=0.0f;
         selected_meso_goal_intermediate_yaw_=0.0f;
         selected_meso_goal_has_intermediate_yaw_=false;
-        reached_meso_goal_id_=-1;
-        meso_goal_reached_pending_=false;
         planned_meso_path_ids_.clear();
         gng_.setFrozenPersistentNodes({});
         map_loaded_=true;
@@ -1275,76 +1295,6 @@ private:
             it!=meso_isolated_node_counts_.end();){
             if(active_ids.count(it->first)==0)
                 it=meso_isolated_node_counts_.erase(it);
-            else ++it;
-        }
-        return static_cast<int>(nodes_to_remove.size());
-    }
-
-    int retainCurrentMesoConnectedComponent(
-        const Eigen::Vector3f& current_position){
-        int nearest_node_id=-1;
-        float nearest_squared_distance=
-            std::numeric_limits<float>::infinity();
-        for(const auto& node : gng_.nodes){
-            if(node.id<0) continue;
-            const float squared_distance=
-                (node.weight-current_position).squaredNorm();
-            if(squared_distance<nearest_squared_distance){
-                nearest_squared_distance=squared_distance;
-                nearest_node_id=node.id;
-            }
-        }
-        if(nearest_node_id<0) return 0;
-
-        // Treat each connected component of the current meso graph as one
-        // cluster, and retain only the component nearest to the vehicle.
-        std::unordered_set<int> retained_node_ids;
-        std::vector<int> pending_node_ids(1,nearest_node_id);
-        retained_node_ids.insert(nearest_node_id);
-        while(!pending_node_ids.empty()){
-            const int node_id=pending_node_ids.back();
-            pending_node_ids.pop_back();
-            const auto neighbours=gng_.edges_per_node.find(node_id);
-            if(neighbours==gng_.edges_per_node.end()) continue;
-            for(const int neighbour_id : neighbours->second){
-                if(neighbour_id<0 ||
-                   neighbour_id>=static_cast<int>(gng_.nodes.size()) ||
-                   gng_.nodes[neighbour_id].id<0) continue;
-                if(retained_node_ids.insert(neighbour_id).second)
-                    pending_node_ids.push_back(neighbour_id);
-            }
-        }
-
-        std::vector<int> nodes_to_remove;
-        for(const auto& node : gng_.nodes){
-            if(node.id>=0 && retained_node_ids.count(node.id)==0)
-                nodes_to_remove.push_back(node.id);
-        }
-        for(const int node_id : nodes_to_remove) gng_.removeNode(node_id);
-
-        // Remove history associated with deleted persistent node IDs as well.
-        std::unordered_set<uint64_t> active_persistent_ids;
-        for(const auto& node : gng_.nodes)
-            if(node.id>=0)
-                active_persistent_ids.insert(node.persistent_id);
-        for(auto it=meso_isolated_node_counts_.begin();
-            it!=meso_isolated_node_counts_.end();){
-            if(active_persistent_ids.count(it->first)==0)
-                it=meso_isolated_node_counts_.erase(it);
-            else ++it;
-        }
-        for(auto it=meso_edge_obstacle_states_.begin();
-            it!=meso_edge_obstacle_states_.end();){
-            if(active_persistent_ids.count(it->first.first)==0 ||
-               active_persistent_ids.count(it->first.second)==0)
-                it=meso_edge_obstacle_states_.erase(it);
-            else ++it;
-        }
-        for(auto it=meso_node_merge_counts_.begin();
-            it!=meso_node_merge_counts_.end();){
-            if(active_persistent_ids.count(it->first.first)==0 ||
-               active_persistent_ids.count(it->first.second)==0)
-                it=meso_node_merge_counts_.erase(it);
             else ++it;
         }
         return static_cast<int>(nodes_to_remove.size());
@@ -1668,15 +1618,6 @@ private:
         publishKeyframeMarkers(stamp);
         if(!gng_capture_mode::kSecondCaptureFlight) publishMicroGraph(stamp);
 
-        /* ROS_INFO_STREAM(
-            "stored keyframe=" << keyframe_poses_.size() - 1
-            << " stamp=" << stamp
-            << " position=" << keyframe.pose.position.transpose()
-            << " orientation_xyzw=["
-            << keyframe.pose.orientation.x() << ", "
-            << keyframe.pose.orientation.y() << ", "
-            << keyframe.pose.orientation.z() << ", "
-            << keyframe.pose.orientation.w() << "]"); */
     }
 
     void publishKeyframeMarkers(const ros::Time& stamp){
@@ -1968,9 +1909,6 @@ private:
             if(points_slam_received_ && !obstacle_cloud->empty())
                 updateMesoEdgeObstacleDetections(*obstacle_cloud);
             removePersistentlyIsolatedMesoNodes();
-            // Temporarily disabled: keep meso nodes in connected components
-            // other than the component containing the current-nearest node.
-            // retainCurrentMesoConnectedComponent(camera_pose.position);
             rebuildMesoComponentCache();
             removeSmallMesoConnectedComponents();
             expandMesoNodeLimitIfNeeded();
@@ -2370,23 +2308,16 @@ private:
             selected_meso_goal_intermediate_yaw_=0.0f;
             selected_meso_goal_has_intermediate_yaw_=false;
             selected_meso_goal_since_=now;
-            reached_meso_goal_id_=-1;
-            meso_goal_reached_pending_=false;
+        }else if(publish_empty_goal_once_){
+          // 到達通知直後は目標なしを配信し、次回以降に再選択する。
+          publish_empty_goal_once_=false;
         }else{
           selected=find_meso(selected_meso_goal_id_);
-          if(meso_goal_reached_pending_ &&
-             reached_meso_goal_id_!=selected_meso_goal_id_){
-              reached_meso_goal_id_=-1;
-              meso_goal_reached_pending_=false;
-          }
-          const bool reached=selected!=nullptr &&
-              meso_goal_reached_pending_ &&
-              reached_meso_goal_id_==selected_meso_goal_id_;
-          if(selected==nullptr || reached || force_goal_reselection_){
+          if(selected==nullptr || force_goal_reselection_){
             const int64_t previous_goal_id=selected_meso_goal_id_;
             const bool previous_goal_disappeared=
                 previous_goal_id>=0 && selected==nullptr;
-            const int64_t excluded_id=(reached || force_goal_reselection_)
+            const int64_t excluded_id=force_goal_reselection_
                 ?selected_meso_goal_id_:-1;
             const bool requested=force_goal_reselection_;
             const GoalCandidate candidate=select_goal(excluded_id);
@@ -2409,23 +2340,21 @@ private:
                     ?", intermediate_yaw="+
                         std::to_string(selected_meso_goal_intermediate_yaw_)
                     :", intermediate_yaw=none")+
-                  "; reason="+(requested?"controller requested reselection":reached?"previous goal reached":
+                  "; reason="+(requested?"controller requested reselection":
                     (previous_goal_disappeared?"previous goal disappeared":
                      "initial goal selection")));
-            }else if(selected==nullptr || requested){
+            }else{
               selected_meso_goal_id_=-1;
               selected_macro_goal_id_=-1;
               selected_meso_goal_yaw_=0.0f;
               selected_meso_goal_intermediate_yaw_=0.0f;
               selected_meso_goal_has_intermediate_yaw_=false;
               selected=nullptr;
-              if(previous_goal_id>=0 || reached)
+              if(previous_goal_id>=0)
                   logDecision("goal unavailable: no reachable meso candidate "
                       "could be selected after goal update");
             }
             selected_meso_goal_since_=now;
-            reached_meso_goal_id_=-1;
-            meso_goal_reached_pending_=false;
             force_goal_reselection_=false;
           }
         }
@@ -2479,6 +2408,13 @@ private:
             exploration_goal_pub_.publish(goal);
             synchronized_state.has_exploration_goal=true;
             synchronized_state.exploration_goal=goal;
+        }else{
+            // 単独の旧トピックでも前回目標が残らないよう、無効IDを明示する。
+            gng_mapper::ExplorationGoal empty_goal;
+            empty_goal.header=meso.header;
+            empty_goal.meso_node_id=-1;
+            empty_goal.pose.orientation.w=1.0;
+            exploration_goal_pub_.publish(empty_goal);
         }
         hierarchical_map_state_pub_.publish(synchronized_state);
         graph_cache_valid_=true;

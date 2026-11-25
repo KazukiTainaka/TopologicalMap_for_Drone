@@ -51,6 +51,7 @@ constexpr bool kKinematicModelCompare = false;  // 指令値と実運動の比�
 constexpr bool kGoHomeWhenStopped = true;  // 全ゼロ指令継続時にglobal原点へ帰還するか
 constexpr double kGoHomeStoppedDurationSec = 10.0;  // 帰還を開始する全ゼロ継続時間[s]
 constexpr bool kLogDecision = true;  // 意思決定をgng_logへ保存するか
+constexpr bool kNavigationTimeLimitEnabled = false;  // 通常探索の目標に制限時間を設けるか
 constexpr bool kSecondCaptureFlight = gng_capture_mode::kSecondCaptureFlight;
 constexpr const char kSavedMapPath[] =
     "/home/kazuki/kalibr_ws/graph_archive/gng_topological_map_state.txt";  // Mapperの地図保存先と合わせる
@@ -62,6 +63,7 @@ public:
   // カメラ姿勢、Odometryを購読する。経路監視・指令再計算・指令配信は
   // それぞれ独立したタイマーで実行される。
   GngAStarController() {
+    initializeDecisionLog();
     max_linear_speed_ = std::max(0.0, std::min(max_linear_speed_, 0.5));
     max_yaw_rate_ = std::max(0.0, std::min(max_yaw_rate_, 0.5));
     max_lateral_speed_ = std::max(0.0, std::min(max_lateral_speed_, 0.01));
@@ -155,6 +157,18 @@ public:
   }
 
 private:
+  // 起動ごとに前回の記録を消し、今回の実行内のイベントだけを残す。
+  void initializeDecisionLog() const {
+    if(!controller_mode_config::kLogDecision) return;
+    const std::string directory="/home/kazuki/kalibr_ws/gng_log";
+    if(::mkdir(directory.c_str(),0755)!=0 && errno!=EEXIST){
+      ROS_WARN_STREAM("Cannot create decision log directory: " << directory);
+      return;
+    }
+    std::ofstream output(decision_log_file_.c_str(),std::ios::out|std::ios::trunc);
+    if(!output) ROS_WARN_STREAM("Cannot initialize decision log: " << decision_log_file_);
+  }
+
   // logDecision：
   // 意思決定ログが有効ならROS時刻と内容をファイル末尾に追記する。ディレクトリ作成・書込み失敗時は制御を止めず記録を省略する。
   void logDecision(const std::string& message) const {
@@ -223,8 +237,6 @@ private:
   ros::Time waiting_rotation_started_at_;  // 経路待機の間欠旋回開始時刻
   ros::Time kinematic_recovery_started_at_;  // 停滞復旧の間欠旋回開始時刻
   ros::Time in_place_rotation_started_at_;  // 共通その場旋回周期の開始時刻
-  ros::Time meso_received_at_;  // メソ層グラフの最終受信時刻
-  ros::Time goal_received_at_;  // 探索目標の最終受信時刻
   ros::Time camera_pose_received_at_;  // カメラ姿勢の最終受信時刻
   ros::Time path_planning_wait_started_at_;  // 経路未生成状態の開始時刻
   geometry_msgs::Twist kinematic_last_output_command_;  // 理想運動積分中の最終出力指令
@@ -273,7 +285,7 @@ private:
   std::size_t rotate_and_go_target_index_=0;  // rotate_and_goの現在目標番号
   double rotate_and_go_travel_yaw_=0.0;  // rotate_and_go区間の進行yaw
   enum class NavigationState {
-    WAITING_FOR_PLAN, FOLLOWING, REPLAN_STOP, CAPTURE_STOP
+    WAITING_FOR_PLAN, FOLLOWING, CAPTURE_STOP
   };
   NavigationState navigation_state_ = NavigationState::WAITING_FOR_PLAN;  // 現在の航法状態
   ros::Time state_started_at_;  // 現在状態へ遷移した時刻
@@ -291,7 +303,6 @@ private:
   double yaw_pid_ki_=0.0;  // yaw PIDのIゲイン
   double yaw_pid_kd_=0.0;  // yaw PIDのDゲイン
   double pid_integral_limit_=1.0;  // PID積分項の絶対値上限
-  double yaw_cost_weight_=0.5;  // マイクロ層経路yaw差コスト係数
   double linear_command_filter_alpha_=0.25;  // 前進指令一次遅れ係数
   double filtered_linear_x_=0.0;  // 前回の平滑化済み前進指令
   bool filtered_linear_x_initialized_=false;  // 前進フィルタ初期化済みか
@@ -303,7 +314,6 @@ private:
   double vel_pcontrol_min_linear_ = 0.1;  // 移動指令の最小速度[m/s]
   double vel_pcontrol_min_angular_ = 0.1;  // 旋回指令の最小角速度[rad/s]
   double rotate_and_go_forward_stop_yaw_ = 0.523598775598;  // 前進を止めるyaw誤差30度[rad]
-  double rotate_and_go_full_yaw_rate_error_ = 0.523598775598;  // 最大旋回境界30度[rad]
   double rotate_and_go_yaw_stop_error_ = 0.3490658503988659;  // 旋回停止・最終yaw許容20度[rad]
   double rotate_and_go_blend_start_yaw_ = 0.523598775598;  // BLEND開始境界30度[rad]
   double rotate_and_go_rotate_return_yaw_ = 0.523598775598;  // ROTATE復帰境界30度[rad]
@@ -332,12 +342,7 @@ private:
   double cmd_vel_publish_rate_=20.0;  // 速度指令の配信周波数[Hz]
   double cmd_vel_update_rate_=5.0;  // 速度指令再計算周波数[Hz]
   double odometry_timeout_ = 5.0;  // odometry途絶判定時間[s]
-  double meso_graph_timeout_ = 5.0;  // メソ層グラフ鮮度判定時間[s]
-  double camera_pose_timeout_ = 1.0;  // カメラ姿勢timeout[s]
-  double exploration_goal_timeout_ = 5.0;  // 探索目標timeout[s]
   double navigation_time_limit_ = 120.0;  // 一目標への航法制限時間[s]
-  double replan_stop_duration_ = 1.0;  // 再計画前の停止時間[s]
-  double capture_stop_duration_ = 1.0;  // 撮影静止時間[s]
   double path_planning_timeout_=10.0;  // 経路未生成時の目標再選択要求時間[s]
   double waiting_backtrack_speed_=0.1;  // 経路待機中に直前経路を戻る速度[m/s]
   double waiting_backtrack_lookback_=0.5;  // 直前経路上の後退目標距離[m]
@@ -353,6 +358,7 @@ private:
   double intermittent_rotation_stop_duration_=2.0;  // 復旧・待機時に静止する時間[s]
   double cmd_vel_log_period_ = 0.2;  // 速度指令ログ間隔[s]
   ros::Time node_started_at_;  // Controller起動時刻
+  ros::Time mission_started_at_;  // 現在の最終目標の受信時刻
   struct PIDState {
     double integral=0.0;  // PID積分値
     double previous_error=0.0;  // PID前回偏差
@@ -521,17 +527,17 @@ private:
     const ros::Time received_at=ros::Time::now();
     meso_graph_=msg->meso_graph;
     have_meso_=true;
-    meso_received_at_=received_at;
     latest_map_state_revision_=msg->revision;
 
     if(!msg->has_exploration_goal){
       if(have_goal_) logDecision("goal cleared: synchronized state has no goal");
       have_goal_=false;
-      goal_received_at_=received_at;
       return;
     }
 
     const auto& synchronized_goal=msg->exploration_goal;
+    if(!have_goal_ || synchronized_goal.meso_node_id!=goal_.meso_node_id)
+      mission_started_at_=received_at;
     const bool changed=!have_goal_ ||
         synchronized_goal.meso_node_id!=goal_.meso_node_id ||
         synchronized_goal.has_intermediate_yaw!=goal_.has_intermediate_yaw ||
@@ -547,7 +553,6 @@ private:
     }
     goal_=synchronized_goal;
     have_goal_=true;
-    goal_received_at_=received_at;
 
     const bool goal_exists=std::any_of(
         meso_graph_.nodes.begin(),meso_graph_.nodes.end(),
@@ -630,18 +635,6 @@ private:
        (now-camera_pose_received_at_).toSec()>odometry_timeout_){
       return false;
     }
-#if 0
-    // Previous timeout monitoring. Restore this block to stop and clear the
-    // path when odometry, camera pose, meso graph, or goal becomes stale.
-    const auto fresh=[&now](const ros::Time& received,double timeout){
-      return timeout<=0.0||(now-received).toSec()<=timeout;
-    };
-    return fresh(odom_received_at_,odometry_timeout_)&&
-        fresh(camera_pose_received_at_,camera_pose_timeout_)&&
-        fresh(meso_received_at_,meso_graph_timeout_)&&
-        fresh(goal_received_at_,exploration_goal_timeout_);
-#endif
-    (void)now;
     return true;
   }
 
@@ -654,8 +647,7 @@ private:
         (now-reference).toSec()>odometry_timeout_;
   }
 
-  // 距離だけでなく直前周期からの変化も確認する到達判定。
-  // 新しい目標は一周期観測し、許容距離内でも誤差が縮小中なら未到達とする。
+  // 目標との三次元距離が許容値以内か判定する。
   bool positionReachedAfterConvergence(
       const geometry_msgs::Point& target,double error,
       ApproachProgress& progress,double tolerance){
@@ -665,7 +657,7 @@ private:
   }
 
   // applyIntermittentInPlaceRotation：
-  // 並進全成分がゼロで角速度が非ゼロの要求だけを検出する。2秒旋回・3秒ゼロ出力の周期へ変換し、対象外の要求では周期開始時刻をリセットする。
+  // 並進ゼロの旋回要求に5秒旋回・2秒停止を適用する。
   geometry_msgs::Twist applyIntermittentInPlaceRotation(
       const geometry_msgs::Twist& requested,const ros::Time& now){
     geometry_msgs::Twist output=requested;
@@ -2201,6 +2193,20 @@ private:
       publishCommand(geometry_msgs::Twist(),true);
       return;
     }
+    if(controller_mode_config::kNavigationTimeLimitEnabled &&
+       !go_home_active_ && have_goal_ && !mission_started_at_.isZero() && navigation_time_limit_>0.0 &&
+       (now-mission_started_at_).toSec()>=navigation_time_limit_){
+      std_msgs::Int64 request;
+      request.data=goal_.meso_node_id;
+      new_meso_goal_request_pub_.publish(request);
+      stopAndClearPath("navigation time limit exceeded; requesting new goal");
+      travelling_to_meso_goal_=false;
+      have_goal_=false;
+      mission_started_at_=ros::Time();
+      navigation_state_=NavigationState::WAITING_FOR_PLAN;
+      logDecision("navigation time limit exceeded; requested replacement goal");
+      return;
+    }
     if(connectivity_recovery_active_ || kinematic_recovery_active_) return;
     if(!inputsFresh(now)){
       path_planning_wait_started_at_=ros::Time();
@@ -2208,7 +2214,6 @@ private:
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
       return;
     }
-    if(go_home_completed_) return;
     if(go_home_active_){
       if(navigation_state_!=NavigationState::FOLLOWING)
         planHomePath();
@@ -2242,22 +2247,10 @@ private:
           }
         }
 
-        // Previous 5 Hz continuous replanning implementation. Uncomment this
-        // block (and remove the event-driven block above) to restore it:
-        // if(!planPath(true))
-        //   navigation_state_=NavigationState::WAITING_FOR_PLAN;
         return;
-      }
-      if(navigation_time_limit_>0.0&&
-          (now-state_started_at_).toSec()>=navigation_time_limit_){
-        stopAndClearPath("navigation time limit exceeded");
-        navigation_state_=NavigationState::REPLAN_STOP;
-        state_started_at_=now;
       }
       return;
     }
-    if(navigation_state_==NavigationState::REPLAN_STOP&&
-        (now-state_started_at_).toSec()<std::max(0.0,replan_stop_duration_)) return;
     if(navigation_state_==NavigationState::CAPTURE_STOP){
       // Micro-node viewpoint traversal is temporarily disabled. Wait for the
       // mapper to select another meso goal, then plan its meso path.
