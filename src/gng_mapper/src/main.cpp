@@ -370,11 +370,13 @@ private:
     float macro_far_node_distance_ = 15.0f;  // 中点側にもマクロ層ノードを追加する距離[m]
     float macro_node_merge_distance_ = 7.0f;  // マクロ層ノード統合距離（以下）[m]
     uint32_t macro_covered_yaw_min_keyframes_ = 2;  // 撮影済みyaw区画とみなす最低枚数
-    double graph_node_count_log_rate_ = 30.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
+    double graph_node_count_log_rate_ = 1.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
     double graph_publish_rate_ = 30.0;  // 階層グラフ配信周波数[Hz]
     double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
     double initial_goal_selection_delay_ = 20.0;  // 最初の学習によるmeso生成から目標選択までの待機[s]
     bool initial_goal_delay_complete_ = false;  // 初回目標の待機期間を終えたか
+    bool initial_meso_goal_selected_ = false;  // 起動後に初回目標を確定したか
+    float initial_goal_forward_half_angle_ = 0.7853981633974483f;  // 初回目標の前方半角[rad]
     bool first_learned_meso_generated_ = false;  // 起動後に学習で最初のノードが生成されたか
     ros::Time first_learned_meso_generated_at_;  // その生成時刻（ROS時刻）
     double connectivity_recovery_min_reachable_ratio_ = 0.10;  // 通常探索に必要な到達可能メソ層ノード比率
@@ -2344,6 +2346,62 @@ private:
             }
             return result;
         };
+        // 初回専用：現在のmacroに属し、前方±45度かつ到達可能な
+        // mesoのうち現在位置から最も遠いノードを選ぶ。
+        const auto select_initial_goal=[&](){
+            GoalCandidate result;
+            const PoseObservation pose=cameraPoseAt(now);
+            float current_yaw=0.0f;
+            if(!cameraForwardYaw(pose.orientation,current_yaw)) return result;
+            if(current_macro_id<0) return result;
+            float best_distance=-1.0f;
+            const MacroNode* parent=nullptr;
+            for(const auto& node:meso.nodes){
+                if(node.parent_id!=current_macro_id || !reachable_meso_ids.count(node.id) ||
+                   previously_selected_meso_goal_ids_.count(node.id)) continue;
+                const float dx=static_cast<float>(node.pose.position.x)-pose.position.x();
+                const float dy=static_cast<float>(node.pose.position.y)-pose.position.y();
+                const float dz=static_cast<float>(node.pose.position.z)-pose.position.z();
+                if(std::hypot(dx,dy)<=1e-4f ||
+                   std::abs(normalize_yaw(std::atan2(dy,dx)-current_yaw))>
+                       std::max(0.0f,initial_goal_forward_half_angle_)) continue;
+                const auto macro=std::find_if(macro_nodes_.begin(),macro_nodes_.end(),
+                    [&](const MacroNode& candidate){return candidate.id==node.parent_id;});
+                if(macro==macro_nodes_.end()) continue;
+                const float distance=dx*dx+dy*dy+dz*dz;
+                if(!result.node || distance>best_distance ||
+                   (distance==best_distance && node.id<result.node->id)){
+                    best_distance=distance; result.node=&node; parent=&*macro;
+                }
+            }
+            if(!result.node || !parent) return result;
+            result.macro_id=parent->id;
+            std::size_t least_bin=0;
+            for(std::size_t bin=1;bin<6;++bin)
+                if(six_sector_count(*parent,bin)<six_sector_count(*parent,least_bin)) least_bin=bin;
+            constexpr float pi=3.14159265358979323846f;
+            const float bin_width=pi/3.0f;
+            result.yaw=-pi+(static_cast<float>(least_bin)+0.5f)*bin_width;
+            std::size_t least_visible=std::numeric_limits<std::size_t>::max();
+            float least_error=std::numeric_limits<float>::infinity();
+            for(std::size_t bin=0;bin<6;++bin){
+                const float yaw=-pi+(static_cast<float>(bin)+0.5f)*bin_width;
+                std::size_t count=0;
+                for(const auto& other:meso.nodes){
+                    if(other.id==result.node->id) continue;
+                    const float dx=other.pose.position.x-result.node->pose.position.x;
+                    const float dy=other.pose.position.y-result.node->pose.position.y;
+                    if(std::hypot(dx,dy)>1e-4f &&
+                       std::abs(normalize_yaw(std::atan2(dy,dx)-yaw))<=0.5f*bin_width) ++count;
+                }
+                const float error=std::abs(normalize_yaw(yaw-result.yaw));
+                if(count<least_visible || (count==least_visible && error<least_error)){
+                    least_visible=count; least_error=error; result.intermediate_yaw=yaw;
+                }
+            }
+            result.has_intermediate_yaw=true;
+            return result;
+        };
         // Keep the selected target without reevaluating all candidates at the
         // graph publication rate. Candidate selection runs only for the first
         // target, after an actual arrival, or if the selected node disappeared.
@@ -2375,8 +2433,11 @@ private:
             const int64_t excluded_id=force_goal_reselection_
                 ?selected_meso_goal_id_:-1;
             const bool requested=force_goal_reselection_;
-            const GoalCandidate candidate=select_goal(excluded_id);
+            const bool selecting_initial=!initial_meso_goal_selected_;
+            const GoalCandidate candidate=selecting_initial
+                ?select_initial_goal():select_goal(excluded_id);
             if(candidate.node!=nullptr){
+              initial_meso_goal_selected_=true;
               selected_meso_goal_id_=candidate.node->id;
               selected_macro_goal_id_=candidate.macro_id;
               selected_meso_goal_yaw_=candidate.yaw;
@@ -2395,7 +2456,7 @@ private:
                     ?", intermediate_yaw="+
                         std::to_string(selected_meso_goal_intermediate_yaw_)
                     :", intermediate_yaw=none")+
-                  "; reason="+(requested?"controller requested reselection":
+                  "; reason="+(selecting_initial?"initial forward goal":requested?"controller requested reselection":
                     (previous_goal_disappeared?"previous goal disappeared":
                      "initial goal selection")));
             }else{
