@@ -332,8 +332,8 @@ private:
     float keyframe_marker_length_ = 0.5f;  // キーフレーム三角形の長さ[m]
     float keyframe_marker_width_ = 0.35f;  // キーフレーム三角形の幅[m]
     int meso_max_nodes_ = 300;  // メソ層GNGノード数上限
-    double meso_node_limit_expansion_ratio_ = 0.90;  // 上限を拡張する使用率
-    int meso_node_limit_increment_ = 100;  // 1回の上限拡張ノード数
+    double meso_node_limit_expansion_ratio_ = 0.95;  // 上限を拡張する使用率
+    int meso_node_limit_increment_ = 50;  // 1回の上限拡張ノード数
     int meso_node_insertion_period_ = 20;  // 標準GNGメソ層ノード追加周期
     int meso_training_iterations_per_frame_ = 150;  // 1特徴点メッセージ当たりのメソ層学習回数
     float meso_winner_learning_rate_ = 0.005f;  // メソ層第一勝者の学習率
