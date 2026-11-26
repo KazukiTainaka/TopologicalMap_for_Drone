@@ -308,8 +308,8 @@ private:
   NavigationState navigation_state_ = NavigationState::WAITING_FOR_PLAN;  // 現在の航法状態
   ros::Time state_started_at_;  // 現在状態へ遷移した時刻
   // Direct source-code settings (not ROS parameters).
-  double max_linear_speed_ = 0.3;  // 並進速度上限[m/s]
-  double max_yaw_rate_ = 0.3;  // yaw角速度上限[rad/s]
+  double max_linear_speed_ = 0.2;  // 並進速度上限[m/s]
+  double max_yaw_rate_ = 0.2;  // yaw角速度上限[rad/s]
   double max_lateral_speed_ = 0.01;  // 機体横方向速度上限[m/s]
   double linear_pid_kp_=0.5;  // 前進PIDのPゲイン
   double linear_pid_ki_=0.0;  // 前進PIDのIゲイン
@@ -330,7 +330,7 @@ private:
   double vel_pcontrol_linear_gain_ = 0.5;  // 位置誤差に対するPゲイン[1/s]
   double vel_pcontrol_angular_gain_ = 0.5;  // yaw誤差に対するPゲイン[1/s]
   double vel_pcontrol_min_linear_ = 0.05;  // 移動指令の最小速度[m/s]
-  double vel_pcontrol_min_angular_ = 0.1;  // 旋回指令の最小角速度[rad/s]
+  double vel_pcontrol_min_angular_ = 0.05;  // 旋回指令の最小角速度[rad/s]
   double force_left_yaw_threshold_ = 2.792526803190927;  // 正面から160度以上なら左旋回[rad]
   double rotate_and_go_forward_stop_yaw_ = 0.523598775598;  // 前進を止めるyaw誤差30度[rad]
   double rotate_and_go_yaw_stop_error_ = 0.3490658503988659;  // 旋回停止・最終yaw許容20度[rad]
