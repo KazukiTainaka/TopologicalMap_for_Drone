@@ -298,7 +298,7 @@ private:
     std::string map_state_file_ =
         "/home/kazuki/kalibr_ws/graph_archive/gng_topological_map_state.txt";  // 地図保存先
         // "/home/dev/Indoor_drone_slam/ubuntu/slam/third_party/tainaka_gng/gng_mapper/gng_topological_map_state.txt";  // 渡邉先生の環境でのパス
-    bool save_map_ = true;  // 保存地図の読込・終了時保存・探索完了時保存モード
+    bool save_map_ = false;  // 保存地図の読込・終了時保存・探索完了時保存モード
     bool log_decision_ = true;  // 意思決定をgng_logへ保存するモード
     std::string decision_log_file_ =
         "/home/kazuki/kalibr_ws/gng_log/gng_mapper_decisions.txt";  // 意思決定ログ保存先
