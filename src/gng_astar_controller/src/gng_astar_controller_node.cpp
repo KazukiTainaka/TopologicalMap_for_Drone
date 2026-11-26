@@ -49,7 +49,6 @@ constexpr bool kAltitudeSway = false;  // 高度揺動を有効化するか
 constexpr bool kUpAndDownForSim = true;  // シミュレーション初期化時のみ上下運動する
 constexpr double kSimVerticalSwitchPeriod = 3.0;  // 上昇・下降の切替時間[s]
 constexpr double kSimVerticalSpeed = 0.1;  // 初期化時の上下速度[m/s]
-constexpr double kSimInitializationMinDuration = 30.0;  // 起動から最低限上下動を行う時間[s]
 constexpr double kAltitudeSwaySwitchPeriodSec = 3.0;  // 上下切替周期[s]
 constexpr double kAltitudeSwaySpeed = 0.1;  // linear.zへ加える上下速度[m/s]
 constexpr bool kKinematicModelCompare = false;  // 指令値と実運動の比較による停滞復旧を有効化するか
@@ -560,6 +559,20 @@ private:
     }
 
     const auto& synchronized_goal=msg->exploration_goal;
+    const bool goal_exists=std::any_of(
+        meso_graph_.nodes.begin(),meso_graph_.nodes.end(),
+        [&](const gng_mapper::GraphNode& node){
+          return synchronized_goal.meso_node_id>=0 &&
+              node.id==synchronized_goal.meso_node_id;
+        });
+    if(controller_mode_config::kUpAndDownForSim &&
+       !controller_mode_config::kSecondCaptureFlight &&
+       !sim_initialization_completed_ && goal_exists){
+      sim_initialization_completed_=true;
+      latest_command_=geometry_msgs::Twist();
+      cmd_vel_pub_.publish(latest_command_);
+      logDecision("up_and_down_for_sim completed: first valid meso goal received");
+    }
     if(pending_unreachable_goal_id_>=0 &&
        synchronized_goal.meso_node_id!=pending_unreachable_goal_id_)
       pending_unreachable_goal_id_=-1;
@@ -583,11 +596,6 @@ private:
     goal_=synchronized_goal;
     have_goal_=true;
 
-    const bool goal_exists=std::any_of(
-        meso_graph_.nodes.begin(),meso_graph_.nodes.end(),
-        [&](const gng_mapper::GraphNode& node){
-          return node.id==goal_.meso_node_id;
-        });
     if(!goal_exists) notifyUnavailableMesoGoal(goal_.meso_node_id);
   }
   void trackingRatioCallback(const std_msgs::Float32::ConstPtr& msg){
@@ -652,7 +660,7 @@ private:
          !std::isfinite(norm2) || norm2<1e-12) return;
       ever_received_camera_pose_=true;
       if(controller_mode_config::kUpAndDownForSim){
-        logDecision("up_and_down_for_sim: first camera pose received; waiting for minimum duration");
+        logDecision("up_and_down_for_sim: first camera pose received; waiting for a valid meso goal");
       }
     }
     // 途絶中にキューに残った姿勢を復帰後の姿勢として使わない。
@@ -1120,14 +1128,8 @@ private:
   // 配信タイマーごとに保持済み指令を送る。起動待機後のOdometry途絶や必須入力不足があればゼロへ上書きし、安全側で配信する。
   void publishStoredCommand(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
-    if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_){
+    if(controller_mode_config::kUpAndDownForSim && !controller_mode_config::kSecondCaptureFlight && !sim_initialization_completed_){
       const double elapsed=std::max(0.0,(now-node_started_at_).toSec());
-      if(ever_received_camera_pose_ && elapsed>=controller_mode_config::kSimInitializationMinDuration){
-        sim_initialization_completed_=true;
-        latest_command_=geometry_msgs::Twist();
-        cmd_vel_pub_.publish(latest_command_);
-        logDecision("up_and_down_for_sim completed: pose received and minimum duration elapsed");
-      }else{
         geometry_msgs::Twist command;
         // 初回姿勢の受信後にVIOが途絶した場合、上下動より安全停止を優先する。
         if(!ever_received_camera_pose_ || (!no_odomimu_ && have_camera_pose_ && !odometryTimedOut(now))){
@@ -1137,7 +1139,6 @@ private:
         }
         cmd_vel_pub_.publish(command);
         return;
-      }
     }
     if(no_odomimu_){
       latest_command_=geometry_msgs::Twist();
@@ -2269,7 +2270,7 @@ private:
   void replan(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
     if(pending_unreachable_goal_id_>=0) return;
-    if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_) return;
+    if(controller_mode_config::kUpAndDownForSim && !controller_mode_config::kSecondCaptureFlight && !sim_initialization_completed_) return;
     if(controller_mode_config::kSecondCaptureFlight){
       if(no_odomimu_ || !have_camera_pose_ || odometryTimedOut(now) ||
          !saved_map_loaded_ || capture_completed_ || capture_plan_failed_) return;
@@ -2701,7 +2702,7 @@ private:
       publishCommand(geometry_msgs::Twist(),true);
       return;
     }
-    if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_) return;
+    if(controller_mode_config::kUpAndDownForSim && !controller_mode_config::kSecondCaptureFlight && !sim_initialization_completed_) return;
     if(no_odomimu_){
       publishCommand(geometry_msgs::Twist(),true);
       return;

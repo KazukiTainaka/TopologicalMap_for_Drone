@@ -93,6 +93,7 @@ public:
                                    float fixed_scale);
     void setMaximumNodeCount(int maximum_nodes);
     int maximumNodeCount() const { return maximum_node_count; }
+    uint64_t nextPersistentId() const { return next_persistent_id; }
     void setFrozenPersistentNode(int64_t persistent_id) {
         frozen_persistent_ids.clear();
         if (persistent_id >= 0)
