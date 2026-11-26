@@ -45,6 +45,9 @@ namespace controller_mode_config {
 constexpr const char kMesoPathPlanningMode[] = "local_step";  // メソ層経路計画方式（astar / gentle_turn / local_step）
 constexpr const char kVelocityControlMode[] = "rotate_and_go";  // 速度制御方式（PID_tracker / rotate_and_go）
 constexpr bool kAltitudeSway = false;  // 高度揺動を有効化するか
+constexpr bool kUpAndDownForSim = true;  // シミュレーション初期化時のみ上下運動する
+constexpr double kSimVerticalSwitchPeriod = 3.0;  // 上昇・下降の切替時間[s]
+constexpr double kSimVerticalSpeed = 0.1;  // 初期化時の上下速度[m/s]
 constexpr double kAltitudeSwaySwitchPeriodSec = 3.0;  // 上下切替周期[s]
 constexpr double kAltitudeSwaySpeed = 0.1;  // linear.zへ加える上下速度[m/s]
 constexpr bool kKinematicModelCompare = false;  // 指令値と実運動の比較による停滞復旧を有効化するか
@@ -230,6 +233,7 @@ private:
   bool have_meso_ = false;  // メソ層グラフを受信済みか
   bool have_goal_ = false;  // 探索目標を受信済みか
   bool have_camera_pose_ = false;  // 現在カメラ姿勢を受信済みか
+  bool ever_received_camera_pose_ = false;  // 初回姿勢受信後は初期化上下動を再開しない
   bool odometry_timed_out_ = false;  // odometry途絶中か
   bool connectivity_recovery_active_ = false;  // 低連結時の前後往復動作中か
   geometry_msgs::Vector3 connectivity_recovery_direction_;  // 世界座標系の安全レイ単位方向
@@ -284,6 +288,7 @@ private:
   RotateAndGoPhase rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;  // rotate_and_goの現在フェーズ
   std::size_t rotate_and_go_target_index_=0;  // rotate_and_goの現在目標番号
   double rotate_and_go_travel_yaw_=0.0;  // rotate_and_go区間の進行yaw
+  bool final_position_reached_once_=false;  // 最終位置に一度到達したか
   enum class NavigationState {
     WAITING_FOR_PLAN, FOLLOWING, CAPTURE_STOP
   };
@@ -313,6 +318,7 @@ private:
   double vel_pcontrol_angular_gain_ = 0.5;  // yaw誤差に対するPゲイン[1/s]
   double vel_pcontrol_min_linear_ = 0.05;  // 移動指令の最小速度[m/s]
   double vel_pcontrol_min_angular_ = 0.1;  // 旋回指令の最小角速度[rad/s]
+  double force_left_yaw_threshold_ = 2.792526803190927;  // 正面から160度以上なら左旋回[rad]
   double rotate_and_go_forward_stop_yaw_ = 0.523598775598;  // 前進を止めるyaw誤差30度[rad]
   double rotate_and_go_yaw_stop_error_ = 0.3490658503988659;  // 旋回停止・最終yaw許容20度[rad]
   double rotate_and_go_blend_start_yaw_ = 0.523598775598;  // BLEND開始境界30度[rad]
@@ -336,6 +342,7 @@ private:
   double waypoint_tolerance_ = 0.3;  // メソ層・中間ノードの位置到達許容値[m]
   double waypoint_tolerance_sub_ = 0.4;  // local_stepサブゴールの位置到達許容値[m]
   double goal_position_tolerance_ = 0.5;  // 最終目標の位置到達許容値[m]
+  double final_position_correction_max_speed_=0.05;  // 最終姿勢中の前後・左右速度上限[m/s]
   double vertical_error_deadband_ = 0.1;  // 高度誤差不感帯[m]
   double goal_yaw_tolerance_ = 0.3;  // マイクロ層撮影姿勢のyaw到達許容値[rad]
   double replan_rate_=5.0;  // 経路計画状態の監視周波数[Hz]
@@ -474,7 +481,7 @@ private:
         std::max(0.0,vel_pcontrol_linear_gain_)*std::abs(error)));
     return std::copysign(speed,error);
   }
-  // yaw差を[-π,π]に正規化してP制御する。ゼロ誤差では旋回しない。
+  // yaw差を[-π,π]に正規化し、後方160度以上では左旋回を優先する。
   double vel_Pcontrol_angular(double target, double current) const {
     if(!std::isfinite(target) || !std::isfinite(current)) return 0.0;
     const double error=normalizeAngle(target-current);
@@ -483,6 +490,7 @@ private:
     const double lower=std::min(upper,std::max(0.0,vel_pcontrol_min_angular_));
     const double speed=std::min(upper,std::max(lower,
         std::max(0.0,vel_pcontrol_angular_gain_)*std::abs(error)));
+    if(std::abs(error)>=std::max(0.0,force_left_yaw_threshold_)) return speed;
     return std::copysign(speed,error);
   }
   // yawDifference：
@@ -583,6 +591,19 @@ private:
   // cameraPoseCallback：
   // Mapperのcurrent_camera_poseを保存し、受信時刻と有効フラグを更新する。計画・制御で参照する現在位置および光軸方向の元となる。
   void cameraPoseCallback(const geometry_msgs::PoseStamped::ConstPtr& msg){
+    if(!ever_received_camera_pose_){
+      const auto& p=msg->pose.position;
+      const auto& q=msg->pose.orientation;
+      const double norm2=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
+      if(!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+         !std::isfinite(norm2) || norm2<1e-12) return;
+      ever_received_camera_pose_=true;
+      if(controller_mode_config::kUpAndDownForSim){
+        latest_command_=geometry_msgs::Twist();
+        cmd_vel_pub_.publish(latest_command_);
+        logDecision("up_and_down_for_sim completed: first camera pose received");
+      }
+    }
     // 途絶中にキューに残った姿勢を復帰後の姿勢として使わない。
     if(no_odomimu_) return;
     if(odometry_timed_out_){
@@ -1021,6 +1042,15 @@ private:
   // 配信タイマーごとに保持済み指令を送る。起動待機後のOdometry途絶や必須入力不足があればゼロへ上書きし、安全側で配信する。
   void publishStoredCommand(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
+    if(controller_mode_config::kUpAndDownForSim && !ever_received_camera_pose_){
+      geometry_msgs::Twist command;
+      const double elapsed=std::max(0.0,(now-node_started_at_).toSec());
+      const double period=std::max(0.01,controller_mode_config::kSimVerticalSwitchPeriod);
+      command.linear.z=(static_cast<int>(std::floor(elapsed/period))%2==0?1.0:-1.0)*
+          controller_mode_config::kSimVerticalSpeed;
+      cmd_vel_pub_.publish(command);
+      return;
+    }
     if(no_odomimu_){
       latest_command_=geometry_msgs::Twist();
       publishActualCommand(latest_command_);
@@ -1132,6 +1162,7 @@ private:
     waypoint_=0;
     rotate_and_go_target_index_=0;
     rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
+    final_position_reached_once_=false;
     local_step_final_subgoal_=false;
     local_step_direct_final_path_active_=false;
     local_step_search_rotation_=false;
@@ -1588,6 +1619,7 @@ private:
     waypoint_=0;
     rotate_and_go_target_index_=0;
     rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
+    final_position_reached_once_=false;
     rotate_and_go_travel_yaw_=current_yaw;
     rotate_waypoint_progress_=ApproachProgress();
     pid_waypoint_progress_=ApproachProgress();
@@ -2148,6 +2180,7 @@ private:
   // local_stepでは直接最終A*以外は最近傍mesoの変更でも再計画する。
   void replan(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
+    if(controller_mode_config::kUpAndDownForSim && !ever_received_camera_pose_) return;
     if(controller_mode_config::kSecondCaptureFlight){
       if(no_odomimu_ || !have_camera_pose_ || odometryTimedOut(now) ||
          !saved_map_loaded_ || capture_completed_ || capture_plan_failed_) return;
@@ -2382,6 +2415,11 @@ private:
     const bool position_reached=positionReachedAfterConvergence(
         target.position,position_error,rotate_waypoint_progress_,
         active_position_tolerance);
+    if(final_mission_target && !capture_home && position_reached &&
+       !final_position_reached_once_){
+      final_position_reached_once_=true;
+      logDecision("final position reached: prioritize target yaw; use bounded body-frame translation for position correction");
+    }
     const auto finalYawPhase=[&](){ return RotateAndGoPhase::ROTATE_TO_FINAL_YAW; };
 
     const auto rotationCommand=[&](double desired_yaw){
@@ -2489,6 +2527,38 @@ private:
     }
 
 
+    // 最終位置に一度到達した後は、位置誤差の方向へ旋回せず、
+    // 最終yawを維持しつつ機体座標系の前後・左右で位置を補正する。
+    if(final_mission_target && final_position_reached_once_){
+      const double final_yaw=yawOf(target.orientation);
+      const double yaw_error=rotationCommand(final_yaw);
+      if(!position_reached){
+        const double dx=target.position.x-current.x;
+        const double dy=target.position.y-current.y;
+        const double c=std::cos(current_yaw),s=std::sin(current_yaw);
+        const double forward_error=c*dx+s*dy;
+        const double lateral_error=-s*dx+c*dy;
+        const double limit=std::max(0.0,final_position_correction_max_speed_);
+        const double gain=std::max(0.0,vel_pcontrol_linear_gain_);
+        command.linear.x=std::max(-limit,std::min(limit,gain*forward_error));
+        command.linear.y=std::max(-limit,std::min(limit,gain*lateral_error));
+        const double z_error=target.position.z-current.z;
+        if(std::abs(z_error)>=std::max(0.0,vertical_error_deadband_))
+          command.linear.z=vel_Pcontrol_linear(target.position.z,current.z);
+        const double linear_norm=std::sqrt(command.linear.x*command.linear.x+
+            command.linear.y*command.linear.y+command.linear.z*command.linear.z);
+        if(linear_norm>max_linear_speed_ && linear_norm>1e-9){
+          const double scale=max_linear_speed_/linear_norm;
+          command.linear.x*=scale; command.linear.y*=scale; command.linear.z*=scale;
+        }
+      }
+      if(position_reached && std::abs(yaw_error)<=
+          std::max(0.0,rotate_and_go_yaw_stop_error_))
+        finishMesoGoal(now,command);
+      publishCommand(command);
+      return;
+    }
+
     // The vehicle may drift outside the position tolerance after entering
     // ROTATE_TO_FINAL_YAW. Correct the final position first instead of
     // remaining stopped with an already-small final-yaw error.
@@ -2538,6 +2608,7 @@ private:
   // 通常追従より優先する。追従時はサブゴール到達と速度制御モードを評価する。
   void control(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
+    if(controller_mode_config::kUpAndDownForSim && !ever_received_camera_pose_) return;
     if(no_odomimu_){
       publishCommand(geometry_msgs::Twist(),true);
       return;
