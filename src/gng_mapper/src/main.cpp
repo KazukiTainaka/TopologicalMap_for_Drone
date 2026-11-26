@@ -63,7 +63,7 @@ public:
         if(gng_capture_mode::kSecondCaptureFlight){
             if(!loadMapState())
                 ROS_ERROR_STREAM("2nd_capture_flight: saved map load failed: " << map_state_file_);
-        }else if(!save_map_ || !loadMapState()) initializeMacroLayer();
+        }else if(save_map_) loadMapState();
         odom_sub_ =
             nh.subscribe(
                 "/run_subscribe_msckf/odomimu",
@@ -165,10 +165,6 @@ public:
         node_started_at_ = ros::Time::now();
         latest_graph_stamp_=ros::Time::now();
         rebuildMesoComponentCache();
-        if(map_loaded_ && !gng_capture_mode::kSecondCaptureFlight){
-            updateMacroLayer();
-            publishHierarchicalGraphs(latest_graph_stamp_);
-        }
         logDecision(std::string("startup: log_decision=true, save_map=")+
             (save_map_?"true":"false")+
             ", graph_publish_rate="+std::to_string(graph_publish_rate_)+
@@ -373,6 +369,10 @@ private:
     double graph_node_count_log_rate_ = 1.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
     double graph_publish_rate_ = 30.0;  // 階層グラフ配信周波数[Hz]
     double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
+    double mapping_start_delay_ = 10.0;  // Open-VINSの最初の出力受信からマップ構築開始までの待機時間[s]
+    bool open_vins_received_ = false;  // Open-VINS出力を受信したか
+    ros::Time first_open_vins_received_at_;  // 最初のOpen-VINS出力を受信したROS時刻
+    bool mapping_started_ = false;  // 待機を終えてマップ構築を開始したか
     double initial_goal_selection_delay_ = 20.0;  // 最初の学習によるmeso生成から目標選択までの待機[s]
     bool initial_goal_delay_complete_ = false;  // 初回目標の待機期間を終えたか
     bool initial_meso_goal_selected_ = false;  // 起動後に初回目標を確定したか
@@ -393,6 +393,26 @@ private:
     bool connectivity_recovery_logged_active_ = false;  // 低連結復旧モードのログ済み状態
     uint64_t hierarchical_map_state_revision_ = 0;  // 同期状態の単調増加更新番号
     std::vector<int64_t> planned_meso_path_ids_;  // Controllerが採用中のメソ層経路ID列
+
+    void recordOpenVinsReception(){
+        if(open_vins_received_) return;
+        open_vins_received_=true;
+        first_open_vins_received_at_=ros::Time::now();
+        logDecision("first Open-VINS output received; mapping start delay="+
+            std::to_string(mapping_start_delay_)+" s");
+    }
+
+    bool mappingReady(){
+        if(gng_capture_mode::kSecondCaptureFlight) return true;
+        if(mapping_started_) return true;
+        if(!open_vins_received_ || !ros::Time::isValid() ||
+           (ros::Time::now()-first_open_vins_received_at_).toSec()<
+               std::max(0.0,mapping_start_delay_)) return false;
+        mapping_started_=true;
+        updateMacroLayer();
+        logDecision("Open-VINS mapping start delay completed; map construction enabled");
+        return true;
+    }
 
     void reachedMesoGoalCallback(const std_msgs::Int64::ConstPtr& msg){
         if(gng_capture_mode::kSecondCaptureFlight) return;
@@ -1239,14 +1259,6 @@ private:
                     std::max(gng_.nodes[from].persistent_id,
                              gng_.nodes[to].persistent_id));
 
-                // Controllerが現在追従している経路エッジは、経路が解除・
-                // 更新されるまで障害物判定によって切断しない。
-                if(isPlannedMesoPathEdge(persistent.first,
-                                         persistent.second)){
-                    meso_edge_obstacle_states_.erase(persistent);
-                    continue;
-                }
-
                 const bool from_is_first=
                     gng_.nodes[from].persistent_id==persistent.first;
                 const Eigen::Vector3f start=from_is_first
@@ -1328,6 +1340,23 @@ private:
                 it=meso_edge_obstacle_states_.erase(it);
             else ++it;
         }
+    }
+
+    void removeMesoNodesNearObstacles(){
+        if(!latest_slam_obstacle_tree_valid_) return;
+        const float clearance=std::max(free_space_obstacle_clearance_,0.0f);
+        if(clearance<=0.0f) return;
+        std::vector<int> unsafe_nodes;
+        std::vector<int> indices(1);
+        std::vector<float> distances(1);
+        for(const auto& node:gng_.nodes){
+            if(node.id<0) continue;
+            const pcl::PointXYZ point(node.weight.x(),node.weight.y(),node.weight.z());
+            if(latest_slam_obstacle_tree_.nearestKSearch(point,1,indices,distances)>0 &&
+               distances.front()<clearance*clearance)
+                unsafe_nodes.push_back(node.id);
+        }
+        for(const int id:unsafe_nodes) gng_.removeNode(id,true);
     }
 
     int removePersistentlyIsolatedMesoNodes(){
@@ -1512,6 +1541,8 @@ private:
 
     void odomCallback(const nav_msgs::Odometry::ConstPtr& msg){
 
+        recordOpenVinsReception();
+
         last_odometry_received_at_ = ros::Time::now();
         if(odometry_timed_out_){
             odometry_timed_out_ = false;
@@ -1601,12 +1632,14 @@ private:
     }
 
     void loopPoseCallback(const nav_msgs::Odometry::ConstPtr& msg){
+        recordOpenVinsReception();
         // loop_pose remains subscribed as an Open-VINS input, but it is not a
         // vehicle/camera pose source. All pose references use cameraPoseAt().
         (void)msg;
     }
 
     void loopExtrinsicCallback(const nav_msgs::Odometry::ConstPtr& msg){
+        recordOpenVinsReception();
         imu_to_camera_.position << msg->pose.pose.position.x,
                                    msg->pose.pose.position.y,
                                    msg->pose.pose.position.z;
@@ -1723,6 +1756,7 @@ private:
     }
 
     void imageCallback(const sensor_msgs::Image::ConstPtr& msg){
+        if(!mappingReady()) return;
         cv_bridge::CvImageConstPtr image;
         try{
             image = cv_bridge::toCvShare(
@@ -1789,6 +1823,7 @@ private:
     }
 
     void pointsSlamCallback(const sensor_msgs::PointCloud2::ConstPtr& msg){
+        recordOpenVinsReception();
         if(gng_capture_mode::kSecondCaptureFlight) return;
 
         if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_){
@@ -1843,9 +1878,17 @@ private:
         if(latest_slam_obstacle_tree_valid_)
             latest_slam_obstacle_tree_.setInputCloud(obstacle_cloud);
         ++points_slam_revision_;
+        if(latest_slam_obstacle_tree_valid_ && mappingReady()){
+            removeMesoNodesNearObstacles();
+            updateMesoEdgeObstacleDetections(*obstacle_cloud);
+            rebuildMesoComponentCache();
+            updateMacroLayer();
+            latest_graph_stamp_=msg->header.stamp;
+        }
     }
 
     void loopFCallback(const sensor_msgs::PointCloud::ConstPtr& msg){
+        recordOpenVinsReception();
         if(gng_capture_mode::kSecondCaptureFlight) return;
         if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_){
             return;
@@ -1914,6 +1957,7 @@ private:
         }
         latest_tracked_feature_count_=valid_tracked_feature_count;
         latest_tracked_feature_count_stamp_=msg->header.stamp;
+        if(!mappingReady()) return;
         const auto segments=makeFreeSpaceRaySegments(camera_pose.position,ray_features);
         const auto obstacle_cloud=latest_slam_obstacles_;
         if(!segments.empty()){
@@ -1955,10 +1999,17 @@ private:
                     }
                 }
             }
-            if(accepted==0) return;
-            mergeCloseMesoNodes();
-            if(points_slam_received_ && !obstacle_cloud->empty())
+            if(points_slam_received_ && !obstacle_cloud->empty()){
+                removeMesoNodesNearObstacles();
                 updateMesoEdgeObstacleDetections(*obstacle_cloud);
+            }
+            if(accepted==0){
+                rebuildMesoComponentCache();
+                updateMacroLayer();
+                latest_graph_stamp_=msg->header.stamp;
+                return;
+            }
+            mergeCloseMesoNodes();
             removePersistentlyIsolatedMesoNodes();
             rebuildMesoComponentCache();
             removeSmallMesoConnectedComponents();
@@ -1972,6 +2023,7 @@ private:
         if(gng_capture_mode::kSecondCaptureFlight) return;
         if(!pose_received_ || !extrinsic_received_ || odometry_timed_out_)
             return;
+        if(!mappingReady()) return;
         const ros::Time stamp=latest_graph_stamp_.isZero()
             ?ros::Time::now():latest_graph_stamp_;
         publishHierarchicalGraphs(stamp);
@@ -2016,6 +2068,7 @@ private:
     }
 
     void publishHierarchicalGraphs(const ros::Time& stamp){
+        if(!mappingReady()) return;
         gng_mapper::TopologicalGraph meso;
         meso.header.stamp = stamp; meso.header.frame_id = "global"; meso.layer = "meso";
         const ros::Time now = ros::Time::now();

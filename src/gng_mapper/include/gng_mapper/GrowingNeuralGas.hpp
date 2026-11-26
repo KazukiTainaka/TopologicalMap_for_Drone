@@ -115,7 +115,7 @@ public:
                                    float insertion_distance);
     bool mergeNodes(const std::vector<int>& node_ids,
                     uint64_t* new_persistent_id = nullptr);
-    bool removeNode(int node_id);
+    bool removeNode(int node_id, bool force = false);
     void removeEdge(int node_1, int node_2) { remove_edge(node_1, node_2); }
     void replaceEdges(const std::vector<std::pair<int, int>>& new_edges);
     bool restoreState(

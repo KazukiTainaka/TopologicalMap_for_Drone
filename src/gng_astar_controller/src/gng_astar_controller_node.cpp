@@ -550,6 +550,34 @@ private:
     have_meso_=true;
     latest_map_state_revision_=msg->revision;
 
+    // 経路ノードの位置は固定されても、障害物検出では削除され得る。
+    // 欠損した経路上を飛行し続けないよう、グラフ受信時に即停止する。
+    if(!path_.empty()){
+      std::unordered_set<int64_t> active_nodes;
+      for(const auto& node:meso_graph_.nodes) active_nodes.insert(node.id);
+      bool valid=true;
+      for(const auto& node:path_)
+        if(node.id>=0 && active_nodes.count(node.id)==0){ valid=false; break; }
+      for(std::size_t i=1;valid && i<path_.size();++i){
+        const int64_t a=path_[i-1].id, b=path_[i].id;
+        if(a<0 || b<0 || a==b) continue;
+        const bool exists=std::any_of(meso_graph_.edges.begin(),meso_graph_.edges.end(),
+          [a,b](const gng_mapper::GraphEdge& edge){
+            return (edge.from_id==a && edge.to_id==b) ||
+                   (edge.from_id==b && edge.to_id==a);
+          });
+        if(!exists) valid=false;
+      }
+      if(!valid){
+        stopAndClearPath("planned meso node or edge removed; replan required");
+        // 障害物で無効になった経路は待機中の後退にも再利用しない。
+        previous_smoothed_path_.clear();
+        navigation_state_=NavigationState::WAITING_FOR_PLAN;
+        travelling_to_meso_goal_=false;
+        logDecision("planned graph path invalidated; requesting replanning");
+      }
+    }
+
     if(!msg->has_exploration_goal){
       pending_unreachable_goal_id_=-1;
       high_tracking_ratio_since_=ros::Time(); tracking_ratio_goal_id_=-1;

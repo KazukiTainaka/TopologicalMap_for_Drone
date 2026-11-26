@@ -169,10 +169,10 @@ bool GrowingNeuralGas<PointT>::mergeNodes(
 }
 
 template <typename PointT>
-bool GrowingNeuralGas<PointT>::removeNode(int node_id)
+bool GrowingNeuralGas<PointT>::removeNode(int node_id, bool force)
 {
     if (node_id < 0 || node_id >= static_cast<int>(nodes.size()) ||
-        nodes[node_id].id < 0 || isFrozenNode(node_id))
+        nodes[node_id].id < 0 || (!force && isFrozenNode(node_id)))
         return false;
     std::vector<int> neighbours;
     const auto found = edges_per_node.find(node_id);
