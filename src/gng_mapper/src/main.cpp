@@ -36,6 +36,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <random>
 #include <iostream>
 #include <string>
 #include <sys/stat.h>
@@ -311,10 +312,9 @@ private:
     float minimum_feature_depth_ = 0.10f;  // 使用特徴点の最小奥行き[m]
     float maximum_feature_depth_ = 15.0f;  // 使用特徴点の最大奥行き[m]
     float free_space_feature_endpoint_clearance_ = 0.8f;  // 特徴点手前の非サンプリング距離[m]
-    float free_space_sampling_step_ = 0.2f;  // レイ上の等間隔サンプリング間隔[m]
+    std::mt19937 free_space_random_generator_{std::random_device{}()};  // レイ・位置の乱数生成器
     float free_space_obstacle_clearance_ = 0.5f;  // 自由空間点の最小障害物距離[m]
     float micro_max_nearest_meso_distance_ = 0.5f;  // micro候補と最近傍mesoの最大距離[m]
-    float micro_min_same_bin_distance_ = 3.0f;  // 同一macro・yaw区画内でのmicro最小間隔[m]
     uint32_t minimum_micro_tracked_features_ = 30;  // micro記録に必要な追跡特徴点数
     double micro_tracked_feature_max_age_ = 0.5;  // 画像と特徴点数の最大時刻差[s]
     float micro_meso_view_half_angle_ = 0.523598776f;  // meso計数視野の半角[rad]
@@ -464,6 +464,17 @@ private:
         first_macro.anchor_meso_id=first_meso->persistent_id;
         first_macro.position=first_meso->weight;
         macro_nodes_.push_back(first_macro);
+    }
+
+    // 同一macro・方向区画に複数ある場合は最も古いIDだけを保持する。
+    void retainOneMicroPerMacroBin(){
+        std::sort(micro_nodes_.begin(),micro_nodes_.end(),
+            [](const MicroNode& a,const MicroNode& b){return a.id<b.id;});
+        std::set<std::pair<int64_t,std::size_t>> seen;
+        micro_nodes_.erase(std::remove_if(micro_nodes_.begin(),micro_nodes_.end(),
+            [&](const MicroNode& micro){
+                return !seen.emplace(micro.parent_macro_id,micro.yaw_bin).second;
+            }),micro_nodes_.end());
     }
 
     void updateMacroLayer(){
@@ -629,6 +640,7 @@ private:
                        micro.parent_macro_id==old_second_id)
                         micro.parent_macro_id=merged.id;
                 }
+                retainOneMicroPerMacroBin();
                 if(selected_macro_goal_id_==old_first_id ||
                    selected_macro_goal_id_==old_second_id)
                     selected_macro_goal_id_=merged.id;
@@ -704,17 +716,13 @@ private:
                     bin=std::max(0,std::min(5,bin));
                     uint32_t& count=macro.keyframe_yaw_bin_counts[
                         static_cast<std::size_t>(bin)];
-                    const float minimum_distance=std::max(
-                        0.0f,micro_min_same_bin_distance_);
-                    const bool too_close=std::any_of(
+                    const bool already_registered=std::any_of(
                         micro_nodes_.begin(),micro_nodes_.end(),
                         [&](const MicroNode& existing){
                             return existing.parent_macro_id==macro.id &&
-                                existing.yaw_bin==static_cast<std::size_t>(bin) &&
-                                (existing.pose.position-keyframe.pose.position).norm()
-                                    <minimum_distance;
+                                existing.yaw_bin==static_cast<std::size_t>(bin);
                         });
-                    if(!too_close &&
+                    if(!already_registered &&
                        nearest_meso_distance<=
                            micro_max_nearest_meso_distance_ &&
                        keyframe.tracked_feature_count>=
@@ -1097,6 +1105,7 @@ private:
         meso_node_merge_counts_.swap(restored_merge);
         next_macro_node_id_=std::max<int64_t>(1,restored_next_macro_id);
         micro_nodes_.swap(restored_micros);
+        retainOneMicroPerMacroBin();
         next_micro_node_id_=std::max<int64_t>(1,restored_next_micro_id);
 
         for(auto& macro : macro_nodes_) macro.assigned_meso_count=0;
@@ -1789,7 +1798,7 @@ private:
         const PoseObservation camera_pose=cameraPoseAt(msg->header.stamp);
         latest_free_space_ray_direction_.setZero();
         latest_free_space_ray_valid_=false;
-        std::vector<Eigen::Vector3f> free_space_samples;
+        std::vector<Eigen::Vector3f> ray_features;
         std::unordered_set<int> visible_feature_ids;
         std::unordered_set<int> observed_feature_ids;
         uint32_t valid_tracked_feature_count=0;
@@ -1832,9 +1841,7 @@ private:
                std::numeric_limits<uint32_t>::max())
                 ++valid_tracked_feature_count;
 
-            auto samples = generateFreeSpaceSamples(camera_pose.position, feature);
-            free_space_samples.insert(
-                free_space_samples.end(),samples.begin(),samples.end());
+            ray_features.push_back(feature);
         }
 
         for(auto it=ray_feature_lifetime_.begin();
@@ -1851,60 +1858,41 @@ private:
         }
         latest_tracked_feature_count_=valid_tracked_feature_count;
         latest_tracked_feature_count_stamp_=msg->header.stamp;
-
-        // Obstacle checks use only persistent landmarks from points_slam.
-        // loop_feats remains the source of free-space rays, but is never
-        // reused as an obstacle cloud when points_slam is absent or empty.
+        const auto segments=makeFreeSpaceRaySegments(camera_pose.position,ray_features);
         const auto obstacle_cloud=latest_slam_obstacles_;
-        if(latest_slam_obstacle_tree_valid_ &&
-           !obstacle_cloud->empty() && !free_space_samples.empty()){
-            const float minimum_clearance =
-                std::max(free_space_obstacle_clearance_, 0.0f);
-            const float minimum_clearance_squared =
-                minimum_clearance * minimum_clearance;
-            std::vector<Eigen::Vector3f> collision_free_samples;
-            collision_free_samples.reserve(free_space_samples.size());
+        if(!segments.empty()){
+            expandMesoNodeLimitIfNeeded();
+            std::uniform_int_distribution<std::size_t> choose_ray(0,segments.size()-1);
+            const float clearance=std::max(free_space_obstacle_clearance_,0.0f);
             std::vector<int> nearest_index(1);
             std::vector<float> nearest_squared_distance(1);
-
-            for(const auto& sample : free_space_samples){
-                const pcl::PointXYZ query(sample.x(), sample.y(), sample.z());
-                if(latest_slam_obstacle_tree_.nearestKSearch(
-                       query, 1, nearest_index, nearest_squared_distance) > 0 &&
-                   nearest_squared_distance.front() >= minimum_clearance_squared){
-                    collision_free_samples.push_back(sample);
-                }
-            }
-            free_space_samples.swap(collision_free_samples);
-        }
-
-        // Every remaining point belongs to a ray that passed the same
-        // obstacle-clearance test as GNG free-space learning. Select the ray
-        // direction whose angle is closest to the current camera optical +Z
-        // direction for low-connectivity recovery motion.
-        if(!obstacle_cloud->empty() && !free_space_samples.empty()){
             const Eigen::Vector3f camera_forward=
                 camera_pose.orientation*Eigen::Vector3f::UnitZ();
             float best_alignment=-std::numeric_limits<float>::infinity();
-            for(const auto& sample : free_space_samples){
-                Eigen::Vector3f direction=sample-camera_pose.position;
-                const float length=direction.norm();
-                if(length<=1.0e-6f) continue;
-                direction/=length;
-                const float alignment=direction.dot(camera_forward);
-                if(!latest_free_space_ray_valid_ ||
-                   alignment>best_alignment){
-                    best_alignment=alignment;
-                    latest_free_space_ray_direction_=direction;
-                    latest_free_space_ray_valid_=true;
+            int accepted=0;
+            for(int attempt=0;attempt<std::max(0,meso_training_iterations_per_frame_);++attempt){
+                const auto& ray=segments[choose_ray(free_space_random_generator_)];
+                std::uniform_real_distribution<float> choose_distance(ray.first,ray.last);
+                const Eigen::Vector3f sample=camera_pose.position+
+                    ray.direction*choose_distance(free_space_random_generator_);
+                if(latest_slam_obstacle_tree_valid_ && !obstacle_cloud->empty()){
+                    const pcl::PointXYZ query(sample.x(),sample.y(),sample.z());
+                    if(latest_slam_obstacle_tree_.nearestKSearch(
+                           query,1,nearest_index,nearest_squared_distance)<=0 ||
+                       nearest_squared_distance.front()<clearance*clearance) continue;
+                }
+                ++accepted;
+                gng_.trainOneWithDistantInsertion(sample,meso_distant_sample_insert_distance_);
+                if(!obstacle_cloud->empty()){
+                    const float alignment=ray.direction.dot(camera_forward);
+                    if(!latest_free_space_ray_valid_ || alignment>best_alignment){
+                        best_alignment=alignment;
+                        latest_free_space_ray_direction_=ray.direction;
+                        latest_free_space_ray_valid_=true;
+                    }
                 }
             }
-        }
-
-        if(!free_space_samples.empty()){
-            expandMesoNodeLimitIfNeeded();
-            gng_.gngTrainWithDistantInsertion(
-                free_space_samples, meso_distant_sample_insert_distance_);
+            if(accepted==0) return;
             mergeCloseMesoNodes();
             if(points_slam_received_ && !obstacle_cloud->empty())
                 updateMesoEdgeObstacleDetections(*obstacle_cloud);
@@ -2677,42 +2665,31 @@ private:
         }
     }
 
-    std::vector<Eigen::Vector3f> generateFreeSpaceSamples(const Eigen::Vector3f& camera, const Eigen::Vector3f& feature){
-    
-        std::vector<Eigen::Vector3f> samples;
-    
-        Eigen::Vector3f dir = feature - camera;
-
-        float len = dir.norm();
-
-        if(len < 0.1f){
-            return samples;
-        }
-
-        dir.normalize();
-        
-        if(free_space_sampling_step_<=0.0f){
-            return samples;
-        }
-
-        const float endpoint_clearance=std::max(
-            0.0f,free_space_feature_endpoint_clearance_);
-        const float maximum_sample_distance=len-endpoint_clearance;
-        if(maximum_sample_distance<0.0f) return samples;
-
-        // Sample at a fixed interval while the remaining ray distance to the
-        // endpoint feature is at least the configured clearance.
-        for(float d=0.0f;d<=maximum_sample_distance;){
-            const Eigen::Vector3f sample = camera + dir * d;
-            if(sample.z() >= minimum_free_space_world_z_ &&
-               sample.z() <= max_free_space_world_z_){
-                samples.push_back(sample);
+    struct FreeSpaceRaySegment { Eigen::Vector3f direction; float first; float last; };
+    std::vector<FreeSpaceRaySegment> makeFreeSpaceRaySegments(
+        const Eigen::Vector3f& camera,
+        const std::vector<Eigen::Vector3f>& features){
+        std::vector<FreeSpaceRaySegment> segments;
+        const float clearance=std::max(0.0f,free_space_feature_endpoint_clearance_);
+        if(minimum_free_space_world_z_>max_free_space_world_z_) return {};
+        for(const auto& feature:features){
+            const Eigen::Vector3f offset=feature-camera;
+            const float length=offset.norm();
+            if(!std::isfinite(length) || length<0.1f || length<=clearance) continue;
+            const Eigen::Vector3f direction=offset/length;
+            float first=0.0f, last=length-clearance;
+            if(std::abs(direction.z())<1e-8f){
+                if(camera.z()<minimum_free_space_world_z_ ||
+                   camera.z()>max_free_space_world_z_) continue;
+            }else{
+                const float a=(minimum_free_space_world_z_-camera.z())/direction.z();
+                const float b=(max_free_space_world_z_-camera.z())/direction.z();
+                first=std::max(first,std::min(a,b));
+                last=std::min(last,std::max(a,b));
             }
-
-            d+=free_space_sampling_step_;
+            if(last>first) segments.push_back({direction,first,last});
         }
-
-        return samples;
+        return segments;
     }
 
 };

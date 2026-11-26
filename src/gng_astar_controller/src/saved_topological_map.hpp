@@ -2,6 +2,8 @@
 
 #include <gng_mapper/TopologicalGraph.h>
 #include <cmath>
+#include <algorithm>
+#include <set>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -132,6 +134,16 @@ inline bool loadSavedTopologicalMap(const std::string& path,
   std::size_t micro_edges=0;
   if(!countSection("MICRO_EDGES",micro_edges) || micro_edges!=0 || !expect("END"))
     return fail("MICRO_EDGES/END");
+  // 古い保存地図でも、同じmacro・yaw区画にある最小IDのmicroのみを使用。
+  std::sort(map.micro.nodes.begin(),map.micro.nodes.end(),
+      [](const gng_mapper::GraphNode& a,const gng_mapper::GraphNode& b){return a.id<b.id;});
+  std::set<std::pair<int64_t,std::size_t>> seen_bins;
+  map.micro.nodes.erase(std::remove_if(map.micro.nodes.begin(),map.micro.nodes.end(),
+      [&](const gng_mapper::GraphNode& node){
+        std::size_t bin=0;
+        while(bin<6 && node.keyframe_yaw_bin_counts[bin]==0) ++bin;
+        return !seen_bins.emplace(node.parent_id,bin).second;
+      }),map.micro.nodes.end());
   if(map.meso.nodes.empty()) return fail("empty MESO_NODES");
   output=std::move(map); error.clear(); return true;
 }

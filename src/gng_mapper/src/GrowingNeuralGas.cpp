@@ -393,6 +393,25 @@ void GrowingNeuralGas<PointT>::gngTrainWithDistantInsertion(
 }
 
 template <typename PointT>
+void GrowingNeuralGas<PointT>::trainOneWithDistantInsertion(
+    const PointT& sample, float distant_insertion_distance)
+{
+    int valid_node_count=0;
+    for(const auto& node:nodes) if(node.id>=0) ++valid_node_count;
+    if(valid_node_count<START_NODE_NUM){
+        if(!addable_node_indicies.empty()) add_node(sample);
+        return;
+    }
+    if(!insertNodeAtDistantSample(sample,distant_insertion_distance))
+        one_train_update(sample);
+    ++n_trial;
+    if(n_trial>=insertion_period){
+        n_trial=0;
+        insert_node_by_accumulated_error();
+    }
+}
+
+template <typename PointT>
 int GrowingNeuralGas<PointT>::removeIsolatedNodes()
 {
     vector<int> isolated_node_ids;

@@ -127,6 +127,8 @@ public:
     void gngTrainWithDistantInsertion(
         const std::vector<PointT>& sample_data,
         float distant_insertion_distance);
+    void trainOneWithDistantInsertion(const PointT& sample,
+                                      float distant_insertion_distance);
 
     /* 接続エッジを持たない有効ノードを削除 */
     int removeIsolatedNodes();
