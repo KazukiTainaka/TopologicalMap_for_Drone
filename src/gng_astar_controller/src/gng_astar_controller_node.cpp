@@ -374,8 +374,8 @@ private:
   int kinematic_compare_required_seconds_=10;  // 復旧旋回までの連続停滞秒数
   double kinematic_compare_min_translation_=0.02;  // 比較対象とする最低理想並進距離[m]
   double kinematic_compare_min_yaw_change_=0.02;  // 比較対象とする最低理想yaw変化量[rad]
-  double intermittent_rotation_on_duration_=5.0;  // 復旧・待機時に旋回する時間[s]
-  double intermittent_rotation_stop_duration_=2.0;  // 復旧・待機時に静止する時間[s]
+  double intermittent_rotation_on_duration_=2.0;  // その場旋回する時間[s]
+  double intermittent_rotation_stop_duration_=3.0;  // その場旋回後の停止時間[s]
   double cmd_vel_log_period_ = 0.2;  // 速度指令ログ間隔[s]
   ros::Time node_started_at_;  // Controller起動時刻
   ros::Time mission_started_at_;  // 現在の最終目標の受信時刻
@@ -737,7 +737,7 @@ private:
   }
 
   // applyIntermittentInPlaceRotation：
-  // 並進ゼロの旋回要求に5秒旋回・2秒停止を適用する。
+  // 並進ゼロの旋回要求に設定された旋回・停止周期を適用する。
   geometry_msgs::Twist applyIntermittentInPlaceRotation(
       const geometry_msgs::Twist& requested,const ros::Time& now){
     geometry_msgs::Twist output=requested;
@@ -757,8 +757,10 @@ private:
     }
     if(in_place_rotation_started_at_.isZero()){
       in_place_rotation_started_at_=now;
-      logDecision("in-place rotation loop started: 5 s rotation / 2 s stop; "
-          "angular_z="+std::to_string(output.angular.z));
+      logDecision("in-place rotation loop started: "+
+          std::to_string(intermittent_rotation_on_duration_)+" s rotation / "+
+          std::to_string(intermittent_rotation_stop_duration_)+" s stop; angular_z="+
+          std::to_string(output.angular.z));
     }
     const double rotate_duration=
         std::max(0.0,intermittent_rotation_on_duration_);
