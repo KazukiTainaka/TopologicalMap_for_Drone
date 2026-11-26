@@ -223,7 +223,7 @@ private:
   bool capture_completed_=false;
   bool capture_plan_failed_=false;
   double capture_turn_cost_weight_=3.0;  // [m/rad] 旋回の重み
-  double capture_origin_tolerance_=0.1;  // [m] 原点帰還の位置許容誤差
+  double capture_origin_tolerance_=0.5;  // [m] 原点帰還の位置許容誤差
   gng_mapper::ExplorationGoal goal_;  // 最新の探索目標
   uint64_t latest_map_state_revision_ = 0;  // 最新同期状態の更新番号
   geometry_msgs::PoseStamped camera_pose_;  // 制御に使う現在カメラ姿勢
@@ -311,7 +311,7 @@ private:
   std::string velocity_control_mode_ = controller_mode_config::kVelocityControlMode;  // 速度制御モード
   double vel_pcontrol_linear_gain_ = 0.5;  // 位置誤差に対するPゲイン[1/s]
   double vel_pcontrol_angular_gain_ = 0.5;  // yaw誤差に対するPゲイン[1/s]
-  double vel_pcontrol_min_linear_ = 0.1;  // 移動指令の最小速度[m/s]
+  double vel_pcontrol_min_linear_ = 0.05;  // 移動指令の最小速度[m/s]
   double vel_pcontrol_min_angular_ = 0.1;  // 旋回指令の最小角速度[rad/s]
   double rotate_and_go_forward_stop_yaw_ = 0.523598775598;  // 前進を止めるyaw誤差30度[rad]
   double rotate_and_go_yaw_stop_error_ = 0.3490658503988659;  // 旋回停止・最終yaw許容20度[rad]
