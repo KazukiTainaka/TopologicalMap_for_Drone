@@ -358,6 +358,8 @@ private:
     double graph_node_count_log_period_ = 1.0;  // 各層ノード数のINFO出力周期[s]
     double graph_publish_rate_ = 30.0;  // 階層グラフ配信周波数[Hz]
     double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
+    double initial_goal_selection_delay_ = 30.0;  // 起動後、最初の目標選択を待つ時間[s]
+    bool initial_goal_delay_complete_ = false;  // 初回目標の待機期間を終えたか
     double connectivity_recovery_min_reachable_ratio_ = 0.10;  // 通常探索に必要な到達可能メソ層ノード比率
     ros::Time node_started_at_;  // Mapper起動時刻
     int64_t selected_meso_goal_id_ = -1;  // 現在選択中のメソ層目標ID
@@ -1956,7 +1958,12 @@ private:
         gng_mapper::TopologicalGraph meso;
         meso.header.stamp = stamp; meso.header.frame_id = "global"; meso.layer = "meso";
         const ros::Time now = ros::Time::now();
-        const bool goal_selection_enabled = true;
+        if(!initial_goal_delay_complete_ && ros::Time::isValid() &&
+           (now-node_started_at_).toSec()>=std::max(0.0,initial_goal_selection_delay_)){
+            initial_goal_delay_complete_=true;
+            logDecision("initial goal selection delay completed");
+        }
+        const bool goal_selection_enabled = initial_goal_delay_complete_;
         int64_t least_id = -1;
         for(const auto& node : gng_.nodes){
             if(node.id<0) continue;
