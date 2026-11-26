@@ -48,6 +48,7 @@ constexpr bool kAltitudeSway = false;  // 高度揺動を有効化するか
 constexpr bool kUpAndDownForSim = true;  // シミュレーション初期化時のみ上下運動する
 constexpr double kSimVerticalSwitchPeriod = 3.0;  // 上昇・下降の切替時間[s]
 constexpr double kSimVerticalSpeed = 0.1;  // 初期化時の上下速度[m/s]
+constexpr double kSimInitializationMinDuration = 30.0;  // 起動から最低限上下動を行う時間[s]
 constexpr double kAltitudeSwaySwitchPeriodSec = 3.0;  // 上下切替周期[s]
 constexpr double kAltitudeSwaySpeed = 0.1;  // linear.zへ加える上下速度[m/s]
 constexpr bool kKinematicModelCompare = false;  // 指令値と実運動の比較による停滞復旧を有効化するか
@@ -233,7 +234,8 @@ private:
   bool have_meso_ = false;  // メソ層グラフを受信済みか
   bool have_goal_ = false;  // 探索目標を受信済みか
   bool have_camera_pose_ = false;  // 現在カメラ姿勢を受信済みか
-  bool ever_received_camera_pose_ = false;  // 初回姿勢受信後は初期化上下動を再開しない
+  bool ever_received_camera_pose_ = false;  // Mapperから有効な姿勢を受信したか
+  bool sim_initialization_completed_ = false;  // 上下動の初期化期間を完了したか
   bool odometry_timed_out_ = false;  // odometry途絶中か
   bool connectivity_recovery_active_ = false;  // 低連結時の前後往復動作中か
   geometry_msgs::Vector3 connectivity_recovery_direction_;  // 世界座標系の安全レイ単位方向
@@ -599,9 +601,7 @@ private:
          !std::isfinite(norm2) || norm2<1e-12) return;
       ever_received_camera_pose_=true;
       if(controller_mode_config::kUpAndDownForSim){
-        latest_command_=geometry_msgs::Twist();
-        cmd_vel_pub_.publish(latest_command_);
-        logDecision("up_and_down_for_sim completed: first camera pose received");
+        logDecision("up_and_down_for_sim: first camera pose received; waiting for minimum duration");
       }
     }
     // 途絶中にキューに残った姿勢を復帰後の姿勢として使わない。
@@ -1042,14 +1042,24 @@ private:
   // 配信タイマーごとに保持済み指令を送る。起動待機後のOdometry途絶や必須入力不足があればゼロへ上書きし、安全側で配信する。
   void publishStoredCommand(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
-    if(controller_mode_config::kUpAndDownForSim && !ever_received_camera_pose_){
-      geometry_msgs::Twist command;
+    if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_){
       const double elapsed=std::max(0.0,(now-node_started_at_).toSec());
-      const double period=std::max(0.01,controller_mode_config::kSimVerticalSwitchPeriod);
-      command.linear.z=(static_cast<int>(std::floor(elapsed/period))%2==0?1.0:-1.0)*
-          controller_mode_config::kSimVerticalSpeed;
-      cmd_vel_pub_.publish(command);
-      return;
+      if(ever_received_camera_pose_ && elapsed>=controller_mode_config::kSimInitializationMinDuration){
+        sim_initialization_completed_=true;
+        latest_command_=geometry_msgs::Twist();
+        cmd_vel_pub_.publish(latest_command_);
+        logDecision("up_and_down_for_sim completed: pose received and minimum duration elapsed");
+      }else{
+        geometry_msgs::Twist command;
+        // 初回姿勢の受信後にVIOが途絶した場合、上下動より安全停止を優先する。
+        if(!ever_received_camera_pose_ || (!no_odomimu_ && have_camera_pose_ && !odometryTimedOut(now))){
+          const double period=std::max(0.01,controller_mode_config::kSimVerticalSwitchPeriod);
+          command.linear.z=(static_cast<int>(std::floor(elapsed/period))%2==0?1.0:-1.0)*
+              controller_mode_config::kSimVerticalSpeed;
+        }
+        cmd_vel_pub_.publish(command);
+        return;
+      }
     }
     if(no_odomimu_){
       latest_command_=geometry_msgs::Twist();
@@ -2180,7 +2190,7 @@ private:
   // local_stepでは直接最終A*以外は最近傍mesoの変更でも再計画する。
   void replan(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
-    if(controller_mode_config::kUpAndDownForSim && !ever_received_camera_pose_) return;
+    if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_) return;
     if(controller_mode_config::kSecondCaptureFlight){
       if(no_odomimu_ || !have_camera_pose_ || odometryTimedOut(now) ||
          !saved_map_loaded_ || capture_completed_ || capture_plan_failed_) return;
@@ -2608,7 +2618,7 @@ private:
   // 通常追従より優先する。追従時はサブゴール到達と速度制御モードを評価する。
   void control(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
-    if(controller_mode_config::kUpAndDownForSim && !ever_received_camera_pose_) return;
+    if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_) return;
     if(no_odomimu_){
       publishCommand(geometry_msgs::Twist(),true);
       return;
