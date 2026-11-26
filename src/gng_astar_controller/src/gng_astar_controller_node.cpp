@@ -10,6 +10,7 @@
 #include <gng_mapper/TopologicalGraph.h>
 #include <std_msgs/Int64.h>
 #include <std_msgs/Bool.h>
+#include <std_msgs/Float32.h>
 #include <std_msgs/String.h>
 #include <std_msgs/Int64MultiArray.h>
 #include <tf2/utils.h>
@@ -124,6 +125,10 @@ public:
     connectivity_recovery_direction_sub_ = nh_.subscribe(
         "/gng_mapper/connectivity_recovery_direction", 1,
         &GngAStarController::connectivityRecoveryDirectionCallback, this);
+    tracking_ratio_sub_=nh_.subscribe("/gng_mapper/keyframe_tracking_ratio",1,
+        &GngAStarController::trackingRatioCallback,this);
+    unreachable_goal_pub_=nh_.advertise<std_msgs::Int64>(
+        "/gng_astar_controller/unreachable_meso_goal",1);
     cmd_vel_pub_ = nh_.advertise<geometry_msgs::Twist>("/cmd_vel", 1);
     path_marker_pub_ = nh_.advertise<visualization_msgs::Marker>(
         "/gng_astar_controller/planned_path_marker", 1, true);
@@ -199,6 +204,13 @@ private:
   ros::Subscriber no_odomimu_sub_;  // MapperからのOdometry途絶通知
   bool no_odomimu_ = true;  // Mapperから正常通知を受けるまで停止
   ros::Subscriber connectivity_recovery_direction_sub_;  // 低連結時の安全レイ方向購読
+  ros::Subscriber tracking_ratio_sub_;  // Mapperのキーフレーム追跡率
+  ros::Publisher unreachable_goal_pub_;  // 到達困難な最終目標の削除要求
+  ros::Time high_tracking_ratio_since_, tracking_ratio_received_at_;
+  int64_t tracking_ratio_goal_id_=-1, pending_unreachable_goal_id_=-1;
+  double unreachable_tracking_ratio_threshold_=0.90;
+  double unreachable_tracking_duration_=10.0;
+  double tracking_ratio_timeout_=0.5;
   ros::Publisher cmd_vel_pub_;  // 飛行速度指令の配信
   ros::Publisher path_marker_pub_;  // RViz用計画経路の配信
   ros::Publisher reference_path_marker_pub_;  // RViz用gentle_turn基準経路の配信
@@ -540,12 +552,17 @@ private:
     latest_map_state_revision_=msg->revision;
 
     if(!msg->has_exploration_goal){
+      pending_unreachable_goal_id_=-1;
+      high_tracking_ratio_since_=ros::Time(); tracking_ratio_goal_id_=-1;
       if(have_goal_) logDecision("goal cleared: synchronized state has no goal");
       have_goal_=false;
       return;
     }
 
     const auto& synchronized_goal=msg->exploration_goal;
+    if(pending_unreachable_goal_id_>=0 &&
+       synchronized_goal.meso_node_id!=pending_unreachable_goal_id_)
+      pending_unreachable_goal_id_=-1;
     if(!have_goal_ || synchronized_goal.meso_node_id!=goal_.meso_node_id)
       mission_started_at_=received_at;
     const bool changed=!have_goal_ ||
@@ -555,6 +572,8 @@ private:
          std::abs(normalizeAngle(synchronized_goal.intermediate_yaw-
              goal_.intermediate_yaw))>1.0e-6);
     if(changed){
+      high_tracking_ratio_since_=ros::Time(); tracking_ratio_goal_id_=-1;
+      kinematic_underperformance_count_=0;
       path_planning_wait_started_at_=ros::Time();
       intermediate_goal_yaw_completed_=false;
       unavailable_goal_notification_id_=-1;
@@ -570,6 +589,38 @@ private:
           return node.id==goal_.meso_node_id;
         });
     if(!goal_exists) notifyUnavailableMesoGoal(goal_.meso_node_id);
+  }
+  void trackingRatioCallback(const std_msgs::Float32::ConstPtr& msg){
+    const ros::Time now=ros::Time::now();
+    const bool active=!controller_mode_config::kSecondCaptureFlight &&
+        !no_odomimu_ && have_goal_ && travelling_to_meso_goal_ &&
+        navigation_state_==NavigationState::FOLLOWING &&
+        !final_position_reached_once_ && pending_unreachable_goal_id_<0;
+    if(!active || !std::isfinite(msg->data) || msg->data<unreachable_tracking_ratio_threshold_ ||
+       (!tracking_ratio_received_at_.isZero() &&
+        (now-tracking_ratio_received_at_).toSec()>tracking_ratio_timeout_) ||
+       (tracking_ratio_goal_id_>=0 && tracking_ratio_goal_id_!=goal_.meso_node_id))
+      high_tracking_ratio_since_=ros::Time();
+    tracking_ratio_received_at_=now;
+    if(active && std::isfinite(msg->data) && msg->data>=unreachable_tracking_ratio_threshold_){
+      if(high_tracking_ratio_since_.isZero()) high_tracking_ratio_since_=now;
+      tracking_ratio_goal_id_=goal_.meso_node_id;
+    }else tracking_ratio_goal_id_=-1;
+  }
+
+  void rejectUnreachableGoal(const char* reason){
+    if(pending_unreachable_goal_id_>=0 || !have_goal_ || goal_.meso_node_id<0) return;
+    pending_unreachable_goal_id_=goal_.meso_node_id;
+    std_msgs::Int64 request; request.data=pending_unreachable_goal_id_;
+    unreachable_goal_pub_.publish(request);
+    logDecision("unreachable goal removal requested: meso_id="+
+        std::to_string(request.data)+"; reason="+reason);
+    ROS_WARN_STREAM("Unreachable goal " << request.data << ": " << reason << "; stopping and requesting removal");
+    stopAndClearPath("unreachable goal detected");
+    travelling_to_meso_goal_=false;
+    navigation_state_=NavigationState::WAITING_FOR_PLAN;
+    high_tracking_ratio_since_=ros::Time(); tracking_ratio_goal_id_=-1;
+    kinematic_underperformance_count_=0;
   }
   void noOdomimuCallback(const std_msgs::Bool::ConstPtr& msg){
     const bool changed=no_odomimu_!=msg->data;
@@ -849,7 +900,8 @@ private:
   // accumulateKinematicIdeal：
   // 最後に出力した速度と経過時間から理想並進量および理想yaw変化量を積算する。実姿勢との差を比較するためのモデルである。
   void accumulateKinematicIdeal(const ros::Time& now){
-    if(!controller_mode_config::kKinematicModelCompare) return;
+    if(!controller_mode_config::kKinematicModelCompare &&
+       controller_mode_config::kSecondCaptureFlight) return;
     if(!kinematic_last_command_time_.isZero()){
       const double dt=std::max(0.0,
           (now-kinematic_last_command_time_).toSec());
@@ -887,8 +939,28 @@ private:
   // compareKinematicModel：
   // 有効時に1秒ごとに速度指令の理想変化と実際のカメラ姿勢変化を比較する。一定時間小さい変化が続けば復旧旋回を開始し、改善時は終了する。
   void compareKinematicModel(const ros::TimerEvent&){
-    if(!controller_mode_config::kKinematicModelCompare) return;
     const ros::Time now=ros::Time::now();
+    if(pending_unreachable_goal_id_>=0){
+      std_msgs::Int64 request; request.data=pending_unreachable_goal_id_;
+      unreachable_goal_pub_.publish(request);
+      return;
+    }
+    const bool detect_goal_stall=!controller_mode_config::kSecondCaptureFlight &&
+        !no_odomimu_ && have_goal_ && travelling_to_meso_goal_ &&
+        navigation_state_==NavigationState::FOLLOWING && !final_position_reached_once_;
+    if(detect_goal_stall && !high_tracking_ratio_since_.isZero() &&
+       tracking_ratio_goal_id_==goal_.meso_node_id &&
+       !tracking_ratio_received_at_.isZero() &&
+       (now-tracking_ratio_received_at_).toSec()<=tracking_ratio_timeout_ &&
+       (now-high_tracking_ratio_since_).toSec()>=unreachable_tracking_duration_){
+      rejectUnreachableGoal("keyframe tracking ratio >= 0.90 for 10 seconds");
+      return;
+    }
+    if(!detect_goal_stall && !controller_mode_config::kKinematicModelCompare){
+      high_tracking_ratio_since_=ros::Time(); tracking_ratio_goal_id_=-1;
+      resetKinematicComparison(now);
+      return;
+    }
     accumulateKinematicIdeal(now);
     if(odometryTimedOut(now) || !have_camera_pose_){
       resetKinematicComparison(now);
@@ -922,7 +994,7 @@ private:
             std::max(0.0,kinematic_compare_min_yaw_change_);
     const bool underperforming=translation_stalled || yaw_stalled;
 
-    ROS_INFO_STREAM("kinematic_model_compare ideal_translation="
+    ROS_DEBUG_STREAM("kinematic_model_compare ideal_translation="
         << kinematic_ideal_translation_ << " m actual_translation="
         << actual_translation << " m ideal_yaw="
         << kinematic_ideal_yaw_change_ << " rad actual_yaw="
@@ -939,7 +1011,12 @@ private:
     }else if(underperforming){
       ++kinematic_underperformance_count_;
       if(kinematic_underperformance_count_>=
-         std::max(1,kinematic_compare_required_seconds_)){
+         std::max(1,kinematic_compare_required_seconds_) && detect_goal_stall){
+        rejectUnreachableGoal("kinematic response <= 25 percent for 10 seconds");
+        resetKinematicComparison(now);
+        return;
+      }else if(kinematic_underperformance_count_>=
+         std::max(1,kinematic_compare_required_seconds_) && controller_mode_config::kKinematicModelCompare){
         kinematic_recovery_active_=true;
         kinematic_recovery_started_at_=now;
         ROS_WARN("kinematic change remained below 25 percent for 10 seconds; "
@@ -976,7 +1053,8 @@ private:
           :-controller_mode_config::kAltitudeSwaySpeed;
       output.linear.z+=sway;
     }
-    if(controller_mode_config::kKinematicModelCompare){
+    if(controller_mode_config::kKinematicModelCompare ||
+       !controller_mode_config::kSecondCaptureFlight){
       accumulateKinematicIdeal(now);
       kinematic_last_output_command_=output;
     }
@@ -2190,6 +2268,7 @@ private:
   // local_stepでは直接最終A*以外は最近傍mesoの変更でも再計画する。
   void replan(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
+    if(pending_unreachable_goal_id_>=0) return;
     if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_) return;
     if(controller_mode_config::kSecondCaptureFlight){
       if(no_odomimu_ || !have_camera_pose_ || odometryTimedOut(now) ||
@@ -2618,6 +2697,10 @@ private:
   // 通常追従より優先する。追従時はサブゴール到達と速度制御モードを評価する。
   void control(const ros::TimerEvent&){
     const ros::Time now=ros::Time::now();
+    if(pending_unreachable_goal_id_>=0){
+      publishCommand(geometry_msgs::Twist(),true);
+      return;
+    }
     if(controller_mode_config::kUpAndDownForSim && !sim_initialization_completed_) return;
     if(no_odomimu_){
       publishCommand(geometry_msgs::Twist(),true);

@@ -15,6 +15,7 @@
 #include <sensor_msgs/image_encodings.h>
 #include <std_msgs/Int64.h>
 #include <std_msgs/Bool.h>
+#include <std_msgs/Float32.h>
 #include <std_msgs/Int64MultiArray.h>
 #include <visualization_msgs/Marker.h>
 #include <visualization_msgs/MarkerArray.h>
@@ -37,6 +38,7 @@
 #include <fstream>
 #include <iomanip>
 #include <random>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <sys/stat.h>
@@ -103,6 +105,11 @@ public:
         planned_meso_path_sub_ = nh.subscribe(
             "/gng_astar_controller/planned_meso_path_ids", 1,
             &GNGMapper::plannedMesoPathCallback, this);
+        unreachable_goal_sub_ = nh.subscribe(
+            "/gng_astar_controller/unreachable_meso_goal", 1,
+            &GNGMapper::unreachableMesoGoalCallback, this);
+        tracking_ratio_pub_=nh.advertise<std_msgs::Float32>(
+            "/gng_mapper/keyframe_tracking_ratio",1);
 
         meso_graph_pub_ = nh.advertise<gng_mapper::TopologicalGraph>(
             "/gng_mapper/meso_graph", 1, true);
@@ -152,6 +159,9 @@ public:
         marker_publish_timer_ = nh.createTimer(
             ros::Duration(1.0 / std::max(marker_publish_rate_, 0.1)),
             &GNGMapper::markerPublishTimerCallback, this);
+        graph_node_count_log_timer_ = nh.createWallTimer(
+            ros::WallDuration(1.0 / std::max(graph_node_count_log_rate_, 0.1)),
+            &GNGMapper::graphNodeCountLogCallback, this);
         node_started_at_ = ros::Time::now();
         latest_graph_stamp_=ros::Time::now();
         rebuildMesoComponentCache();
@@ -210,6 +220,8 @@ private:
     ros::Subscriber loop_extrinsic_sub_;  // IMU・カメラ外部変換の購読
     ros::Subscriber image_sub_;  // キーフレーム判定用RGB画像の購読
     ros::Subscriber reached_meso_goal_sub_;  // メソ層目標到達通知の購読
+    ros::Subscriber unreachable_goal_sub_;  // 到達困難な目標の削除要求
+    ros::Publisher tracking_ratio_pub_;  // キーフレームに対する画像追跡率
     ros::Subscriber new_meso_goal_request_sub_;  // 目標再選択要求の購読
     ros::Subscriber planned_meso_path_sub_;  // 固定対象となる計画経路IDの購読
     ros::Publisher meso_graph_pub_;  // メソ層グラフの配信
@@ -231,6 +243,7 @@ private:
     ros::Timer odometry_watchdog_timer_;  // odometry途絶監視タイマー
     ros::Timer graph_publish_timer_;  // グラフメッセージ配信タイマー
     ros::Timer marker_publish_timer_;  // RViz Marker配信タイマー
+    ros::WallTimer graph_node_count_log_timer_;  // ノード数と追跡率のログタイマー
 
     Eigen::Vector3f current_camera_pos_;  // 現在のカメラ位置
     Eigen::Quaternionf current_imu_orientation_ = Eigen::Quaternionf::Identity();  // 現在のIMU姿勢
@@ -261,6 +274,8 @@ private:
     std::unordered_map<int, Eigen::Vector3f> ray_feature_previous_positions_;  // レイ用特徴点ID別前回位置
     ros::Time latest_tracked_feature_count_stamp_;  // 最新追跡特徴点数の時刻
     uint32_t latest_tracked_feature_count_ = 0;  // 最新Open-VINS有効追跡特徴点数
+    float latest_image_tracking_ratio_ = 0.0f;  // 直近画像のキーフレーム特徴点追跡率
+    ros::Time latest_image_tracking_ratio_received_at_;  // 追跡率の計算時刻
     cv::Mat keyframe_image_;  // 直前キーフレーム画像
     std::vector<cv::Point2f> keyframe_features_;  // 直前キーフレームの追跡点
     PoseObservation imu_to_camera_;  // IMUからカメラへの外部変換
@@ -355,7 +370,7 @@ private:
     float macro_far_node_distance_ = 15.0f;  // 中点側にもマクロ層ノードを追加する距離[m]
     float macro_node_merge_distance_ = 7.0f;  // マクロ層ノード統合距離（以下）[m]
     uint32_t macro_covered_yaw_min_keyframes_ = 2;  // 撮影済みyaw区画とみなす最低枚数
-    double graph_node_count_log_period_ = 1.0;  // 各層ノード数のINFO出力周期[s]
+    double graph_node_count_log_rate_ = 30.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
     double graph_publish_rate_ = 30.0;  // 階層グラフ配信周波数[Hz]
     double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
     double initial_goal_selection_delay_ = 30.0;  // 起動後、最初の目標選択を待つ時間[s]
@@ -390,6 +405,35 @@ private:
         logDecision("goal arrival notification received: meso_id="+
             std::to_string(msg->data)+
             "; clear goal immediately and publish goal-less state before reselection");
+        if(pose_received_ && extrinsic_received_ && !odometry_timed_out_)
+            publishHierarchicalGraphs(ros::Time::now());
+    }
+
+    void unreachableMesoGoalCallback(const std_msgs::Int64::ConstPtr& msg){
+        if(gng_capture_mode::kSecondCaptureFlight || msg->data<0 ||
+           msg->data!=selected_meso_goal_id_) return;
+        int index=-1;
+        for(const auto& node:gng_.nodes)
+            if(node.id>=0 && node.persistent_id==static_cast<uint64_t>(msg->data)){
+                index=node.id; break;
+            }
+        if(index<0) return;
+        // 目標だけ固定解除し、他の経路ノードの固定は維持する。
+        std::vector<int64_t> frozen;
+        for(const auto id:planned_meso_path_ids_)
+            if(id!=msg->data) frozen.push_back(id);
+        gng_.setFrozenPersistentNodes(frozen);
+        if(!gng_.removeNode(index)) return;
+        planned_meso_path_ids_=std::move(frozen);
+        selected_meso_goal_id_=-1;
+        selected_meso_goal_yaw_=0.0f;
+        selected_meso_goal_intermediate_yaw_=0.0f;
+        selected_meso_goal_has_intermediate_yaw_=false;
+        publish_empty_goal_once_=true;
+        rebuildMesoComponentCache();
+        updateMacroLayer();
+        logDecision("removed unreachable meso goal: id="+std::to_string(msg->data));
+        ROS_WARN_STREAM("removed unreachable meso goal " << msg->data << "; selecting a replacement");
         if(pose_received_ && extrinsic_received_ && !odometry_timed_out_)
             publishHierarchicalGraphs(ros::Time::now());
     }
@@ -1611,6 +1655,7 @@ private:
     }
 
     void storeKeyframe(const cv::Mat& gray, const ros::Time& stamp){
+        latest_image_tracking_ratio_received_at_=ros::Time();
         keyframe_image_ = gray.clone();
         detectKeyframeFeatures(keyframe_image_);
 
@@ -1728,6 +1773,11 @@ private:
 
         const float tracking_ratio = static_cast<float>(common_count) /
             static_cast<float>(keyframe_features_.size());
+        latest_image_tracking_ratio_=tracking_ratio;
+        latest_image_tracking_ratio_received_at_=ros::Time::now();
+        std_msgs::Float32 ratio_message;
+        ratio_message.data=tracking_ratio;
+        tracking_ratio_pub_.publish(ratio_message);
 
         if(tracking_ratio < keyframe_tracking_ratio_threshold_){
             storeKeyframe(image->image, msg->header.stamp);
@@ -2413,11 +2463,22 @@ private:
         }
         hierarchical_map_state_pub_.publish(synchronized_state);
         graph_cache_valid_=true;
-        ROS_INFO_STREAM_THROTTLE(
-            std::max(0.1,graph_node_count_log_period_),
-            "graph node counts: micro=" << micro_nodes_.size()
-            << ", meso=" << meso.nodes.size()
-            << ", macro=" << macro_nodes_.size());
+    }
+
+    void graphNodeCountLogCallback(const ros::WallTimerEvent&){
+        std::ostringstream tracking_status;
+        const double tracking_age=latest_image_tracking_ratio_received_at_.isZero()
+            ?std::numeric_limits<double>::infinity()
+            :(ros::Time::now()-latest_image_tracking_ratio_received_at_).toSec();
+        if(pose_received_ && extrinsic_received_ && !odometry_timed_out_ &&
+           tracking_age>=0.0 && tracking_age<=1.0)
+            tracking_status << std::fixed << std::setprecision(1)
+                            << 100.0f*latest_image_tracking_ratio_ << "%";
+        else tracking_status << "unavailable";
+        ROS_INFO_STREAM("graph node counts: micro=" << micro_nodes_.size()
+            << ", meso=" << activeMesoNodeCount()
+            << ", macro=" << macro_nodes_.size()
+            << ". tracked features: " << tracking_status.str());
     }
 
     void publishMicroGraph(const ros::Time& stamp){
