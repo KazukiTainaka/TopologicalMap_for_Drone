@@ -357,7 +357,7 @@ private:
     // Free-space samples above or below this height in the global frame are
     // discarded before they can be used by either GNG layer.
     float minimum_free_space_world_z_ = 1.0f;  // 自由空間点の最低世界座標高度[m]
-    float max_free_space_world_z_ = 2.0f;  // 自由空間点の最高世界座標高度[m]
+    float max_free_space_world_z_ = 2.5f;  // 自由空間点の最高世界座標高度[m]
     double keyframe_tracking_ratio_threshold_ = 0.90;  // キーフレーム化する追跡率閾値
     float keyframe_max_tracking_error_ = 15.0f;  // Optical Flow最大許容誤差[pixel]
     int keyframe_max_features_ = 400;  // 画像から検出する特徴点数上限
@@ -373,7 +373,7 @@ private:
     float meso_min_node_distance_ = 0.50f;  // 標準追加時のメソ層最小間隔[m]
     float meso_node_merge_distance_ = 0.40f;  // メソ層ノード統合距離[m]
     float meso_distant_sample_insert_distance_ = 0.70f;  // 遠隔サンプル即時追加距離[m]
-    float new_edge_obstacle_clearance_ = 0.5f;  // エッジ障害物判定距離[m]
+    float new_edge_obstacle_clearance_ = 0.7f;  // エッジ障害物判定距離[m]
     float meso_edge_recheck_position_change_ = 0.02f;  // エッジ再検査を行う端点移動量[m]
     int meso_edge_obstacle_detection_limit_ = 1;  // メソ層エッジ削除までの障害物検出回数
     int meso_isolated_node_removal_confirmation_ = 10;  // 孤立ノード削除までの連続確認回数
@@ -383,8 +383,8 @@ private:
     int meso_fixed_observation_count_ = 100;  // メソ層ノードほぼ固定化観測数
     float meso_stable_learning_scale_ = 0.5f;  // 安定メソ層ノードの学習率倍率
     float meso_fixed_learning_scale_ = 0.05f;  // 十分観測済みメソ層ノードの学習率倍率
-    float macro_node_insertion_distance_ = 10.0f;  // マクロ層ノード追加間隔[m]
-    float macro_far_node_distance_ = 18.0f;  // 中点側にもマクロ層ノードを追加する距離[m]
+    float macro_node_insertion_distance_ = 8.0f;  // マクロ層ノード追加間隔[m]
+    float macro_far_node_distance_ = 15.0f;  // 中点側にもマクロ層ノードを追加する距離[m]
     float macro_node_merge_distance_ = 7.0f;  // マクロ層ノード統合距離（以下）[m]
     uint32_t macro_covered_yaw_min_keyframes_ = 2;  // 撮影済みyaw区画とみなす最低枚数
     double graph_node_count_log_rate_ = 1.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
