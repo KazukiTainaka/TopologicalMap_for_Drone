@@ -2339,13 +2339,6 @@ private:
             recovery_direction.vector.z=latest_free_space_ray_direction_.z();
         }
         connectivity_recovery_direction_pub_.publish(recovery_direction);
-        int64_t current_macro_id=-1;
-        for(const auto& node : meso.nodes)
-            if(node.id==nearest_current_meso_id){
-                current_macro_id=node.parent_id;
-                break;
-            }
-
         struct GoalCandidate {
             const gng_mapper::GraphNode* node=nullptr;
             float yaw=0.0f;
@@ -2366,9 +2359,6 @@ private:
                    macro_covered_yaw_min_keyframes_) ++covered;
             return covered;
         };
-        const auto six_sectors_complete=[&](const MacroNode& macro){
-            return covered_six_sectors(macro)==6;
-        };
         const auto select_goal=[&](int64_t excluded_id){
             GoalCandidate result;
             if(macro_nodes_.empty()) return result;
@@ -2379,48 +2369,14 @@ private:
             const auto has_meso_candidate=[&](const MacroNode& macro){
                 for(const auto& node : meso.nodes)
                     if(node.parent_id==macro.id && node.id!=excluded_id &&
+                       reachable_meso_ids.count(node.id)!=0 &&
                        previously_selected_meso_goal_ids_.count(node.id)==0)
                         return true;
                 return false;
             };
 
-            // Once a macro area is selected, keep choosing meso goals inside
-            // it until all six 60-degree sectors contain at least the required
-            // number of keyframes.
-            for(const auto& macro : macro_nodes_)
-                if(macro.id==selected_macro_goal_id_ &&
-                   !six_sectors_complete(macro) &&
-                   has_meso_candidate(macro)){
-                    selected_macro=&macro;
-                    selected_covered_yaw_bins=covered_six_sectors(macro);
-                    break;
-                }
-
-            // When no unfinished macro mission is already locked, finish the
-            // six shooting sectors of the area containing the vehicle before
-            // selecting an area elsewhere in the map.
-            if(selected_macro==nullptr && current_macro_id>=0){
-                for(const auto& macro : macro_nodes_)
-                    if(macro.id==current_macro_id &&
-                       !six_sectors_complete(macro) &&
-                       has_meso_candidate(macro)){
-                        selected_macro=&macro;
-                        selected_covered_yaw_bins=
-                            covered_six_sectors(macro);
-                        break;
-                    }
-            }
-
-            const bool completed_previous_macro=std::any_of(
-                macro_nodes_.begin(),macro_nodes_.end(),
-                [&](const MacroNode& macro){
-                    return macro.id==selected_macro_goal_id_ &&
-                        six_sectors_complete(macro);
-                });
-            for(int pass=0;selected_macro==nullptr && pass<2;++pass){
-              for(const auto& macro : macro_nodes_){
-                if(completed_previous_macro && pass==0 &&
-                   macro.id==selected_macro_goal_id_) continue;
+            // 再選択のたびに到達可能なmacroを撮影済み区画数で比較する。
+            for(const auto& macro : macro_nodes_){
                 if(!has_meso_candidate(macro)) continue;
                 const std::size_t covered_yaw_bins=
                     covered_six_sectors(macro);
@@ -2435,7 +2391,6 @@ private:
                     selected_macro=&macro;
                     selected_covered_yaw_bins=covered_yaw_bins;
                 }
-              }
             }
             if(selected_macro==nullptr) return result;
 
@@ -2531,18 +2486,16 @@ private:
             }
             return result;
         };
-        // 初回専用：現在のmacroに属し、前方±45度かつ到達可能な
-        // mesoのうち現在位置から最も遠いノードを選ぶ。
+        // 初回も撮影済み区画数を優先し、同じmacro内では前方の遠いmesoを選ぶ。
         const auto select_initial_goal=[&](){
             GoalCandidate result;
             const PoseObservation pose=cameraPoseAt(now);
             float current_yaw=0.0f;
             if(!cameraForwardYaw(pose.orientation,current_yaw)) return result;
-            if(current_macro_id<0) return result;
             float best_distance=-1.0f;
             const MacroNode* parent=nullptr;
             for(const auto& node:meso.nodes){
-                if(node.parent_id!=current_macro_id || !reachable_meso_ids.count(node.id) ||
+                if(!reachable_meso_ids.count(node.id) ||
                    previously_selected_meso_goal_ids_.count(node.id)) continue;
                 const float dx=static_cast<float>(node.pose.position.x)-pose.position.x();
                 const float dy=static_cast<float>(node.pose.position.y)-pose.position.y();
@@ -2554,8 +2507,12 @@ private:
                     [&](const MacroNode& candidate){return candidate.id==node.parent_id;});
                 if(macro==macro_nodes_.end()) continue;
                 const float distance=dx*dx+dy*dy+dz*dz;
-                if(!result.node || distance>best_distance ||
-                   (distance==best_distance && node.id<result.node->id)){
+                if(!result.node || covered_six_sectors(*macro)<covered_six_sectors(*parent) ||
+                   (covered_six_sectors(*macro)==covered_six_sectors(*parent) &&
+                    (macro->assigned_keyframe_count<parent->assigned_keyframe_count ||
+                     (macro->assigned_keyframe_count==parent->assigned_keyframe_count &&
+                      (macro->id<parent->id || (macro->id==parent->id &&
+                       (distance>best_distance || (distance==best_distance && node.id<result.node->id)))))))){
                     best_distance=distance; result.node=&node; parent=&*macro;
                 }
             }
