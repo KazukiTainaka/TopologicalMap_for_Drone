@@ -63,6 +63,7 @@ public:
         if(gng_capture_mode::kSecondCaptureFlight){
             if(!loadMapState())
                 ROS_ERROR_STREAM("2nd_capture_flight: saved map load failed: " << map_state_file_);
+            else updateBoundaryViewCandidates();
         }else if(save_map_) loadMapState();
         odom_sub_ =
             nh.subscribe(
@@ -159,6 +160,8 @@ public:
         marker_publish_timer_ = nh.createTimer(
             ros::Duration(1.0 / std::max(marker_publish_rate_, 0.1)),
             &GNGMapper::markerPublishTimerCallback, this);
+        boundary_view_timer_ = nh.createTimer(
+            ros::Duration(1.0), &GNGMapper::boundaryViewTimerCallback, this);
         graph_node_count_log_timer_ = nh.createWallTimer(
             ros::WallDuration(1.0 / std::max(graph_node_count_log_rate_, 0.1)),
             &GNGMapper::graphNodeCountLogCallback, this);
@@ -239,6 +242,7 @@ private:
     ros::Timer odometry_watchdog_timer_;  // odometry途絶監視タイマー
     ros::Timer graph_publish_timer_;  // グラフメッセージ配信タイマー
     ros::Timer marker_publish_timer_;  // RViz Marker配信タイマー
+    ros::Timer boundary_view_timer_;  // 境界撮影候補の1 Hz更新
     ros::WallTimer graph_node_count_log_timer_;  // ノード数と追跡率のログタイマー
 
     Eigen::Vector3f current_camera_pos_;  // 現在のカメラ位置
@@ -301,6 +305,15 @@ private:
     };
     std::vector<MacroNode> macro_nodes_;  // マクロ層ノード列
     std::vector<MicroNode> micro_nodes_;  // 撮影位置・姿勢候補列
+    struct BoundaryViewCandidate {
+        int64_t macro_id=-1;
+        uint64_t meso_id=0;
+        Eigen::Vector3f position=Eigen::Vector3f::Zero();
+        float yaw=0.0f;
+        uint32_t visible_boundary_count=0;
+    };
+    std::map<int64_t,std::vector<BoundaryViewCandidate>> boundary_view_candidates_;
+    std::unordered_set<uint64_t> boundary_meso_ids_;  // 直近評価で境界と判定されたmeso ID
     std::unordered_map<uint64_t,int64_t> meso_to_macro_;  // メソ・マクロ所属対応
     std::vector<int64_t> keyframe_to_macro_;  // キーフレーム・マクロ所属対応
     std::unordered_set<uint64_t> macro_checked_meso_ids_;  // 追加判定済みメソID
@@ -320,7 +333,7 @@ private:
     // Direct source-code settings (not ROS parameters).
     int minimum_ray_feature_track_frames_ = 30;  // レイ生成に使う最低連続追跡フレーム数
     float maximum_ray_feature_position_jump_ = 0.5f;  // レイ用特徴点の最大位置変化[m]
-    float minimum_feature_depth_ = 0.30f;  // 使用特徴点の最小奥行き[m]
+    float minimum_feature_depth_ = 0.10f;  // 使用特徴点の最小奥行き[m]
     float maximum_feature_depth_ = 15.0f;  // 使用特徴点の最大奥行き[m]
     float free_space_feature_endpoint_clearance_ = 0.8f;  // 特徴点手前の非サンプリング距離[m]
     std::mt19937 free_space_random_generator_{std::random_device{}()};  // レイ・位置の乱数生成器
@@ -329,6 +342,14 @@ private:
     uint32_t minimum_micro_tracked_features_ = 30;  // micro記録に必要な追跡特徴点数
     double micro_tracked_feature_max_age_ = 0.5;  // 画像と特徴点数の最大時刻差[s]
     float micro_meso_view_half_angle_ = 0.523598776f;  // meso計数視野の半角[rad]
+    int boundary_view_max_per_macro_ = 3;  // 保存時に追加する各macroの候補数
+    float boundary_view_duplicate_distance_ = 1.0f;  // 既存microと追加候補の重複位置許容[m]
+    float boundary_view_duplicate_yaw_ = 0.523598776f;  // 既存microと追加候補の重複yaw許容[rad]
+    float boundary_view_vertical_half_angle_ = 0.436332313f;  // 候補視野の垂直半画角[rad]
+    float boundary_cluster_radius_ = 3.0f;  // 境界ノードの局所的な集まりを判定する半径[m]
+    int boundary_cluster_min_nodes_ = 2;  // 集まりを構成する境界ノードの最小数
+    float boundary_view_min_inset_ = 0.5f;  // 境界の内側へ離す最小距離[m]
+    float boundary_view_max_inset_ = 4.0f;  // 境界の内側へ離す最大距離[m]
     float micro_marker_length_ = 0.35f;  // micro撮影方向矢印の長さ[m]
     float micro_marker_shaft_diameter_ = 0.05f;  // micro矢印軸の直径[m]
     float micro_marker_head_diameter_ = 0.10f;  // micro矢印先端の直径[m]
@@ -369,7 +390,7 @@ private:
     double graph_node_count_log_rate_ = 1.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
     double graph_publish_rate_ = 30.0;  // 階層グラフ配信周波数[Hz]
     double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
-    double mapping_start_delay_ = 10.0;  // Open-VINSの最初の出力受信からマップ構築開始までの待機時間[s]
+    double mapping_start_delay_ = 15.0;  // Open-VINSの最初の出力受信からマップ構築開始までの待機時間[s]
     bool open_vins_received_ = false;  // Open-VINS出力を受信したか
     ros::Time first_open_vins_received_at_;  // 最初のOpen-VINS出力を受信したROS時刻
     bool mapping_started_ = false;  // 待機を終えてマップ構築を開始したか
@@ -537,6 +558,7 @@ private:
         std::set<std::pair<int64_t,std::size_t>> seen;
         micro_nodes_.erase(std::remove_if(micro_nodes_.begin(),micro_nodes_.end(),
             [&](const MicroNode& micro){
+                if(micro.tracked_feature_count==0) return false; // 推定候補は区画上限の対象外
                 return !seen.emplace(micro.parent_macro_id,micro.yaw_bin).second;
             }),micro_nodes_.end());
     }
@@ -783,7 +805,8 @@ private:
                     const bool already_registered=std::any_of(
                         micro_nodes_.begin(),micro_nodes_.end(),
                         [&](const MicroNode& existing){
-                            return existing.parent_macro_id==macro.id &&
+                            return existing.tracked_feature_count>0 &&
+                                existing.parent_macro_id==macro.id &&
                                 existing.yaw_bin==static_cast<std::size_t>(bin);
                         });
                     if(!already_registered &&
@@ -905,6 +928,165 @@ private:
         return false;
     }
 
+    // 実観測済み自由空間の境界らしさをグラフ接続から近似する。
+    // 未観測空間や遮蔽を直接検出するものではない。
+    void updateBoundaryViewCandidates(){
+        constexpr float pi=3.14159265358979323846f;
+        using Node = GNG::NeuronNode<Eigen::Vector3f>;
+        struct BoundaryDirection { const Node* node; float outward_yaw; float gap; };
+        std::vector<const Node*> nodes;
+        std::vector<BoundaryDirection> boundary;
+        for(const auto& node:gng_.nodes) if(node.id>=0) nodes.push_back(&node);
+        for(const auto* node:nodes){
+            const auto found=gng_.edges_per_node.find(node->id);
+            if(found==gng_.edges_per_node.end() || found->second.empty()) continue;
+            std::vector<float> bearings;
+            for(const int id:found->second){
+                if(id<0 || id>=static_cast<int>(gng_.nodes.size()) || gng_.nodes[id].id<0) continue;
+                const Eigen::Vector3f delta=gng_.nodes[id].weight-node->weight;
+                if(std::hypot(delta.x(),delta.y())>1e-4f)
+                    bearings.push_back(std::atan2(delta.y(),delta.x()));
+            }
+            // 水平エッジがなければ外向き方向は決定できない。
+            if(bearings.empty()) continue;
+            std::sort(bearings.begin(),bearings.end());
+            float gap_start=bearings.back();
+            float largest_gap=bearings.front()+2.0f*pi-bearings.back();
+            for(std::size_t i=1;i<bearings.size();++i){
+                const float gap=bearings[i]-bearings[i-1];
+                if(gap>largest_gap){ largest_gap=gap; gap_start=bearings[i-1]; }
+            }
+            if(found->second.size()<=2 || largest_gap>=pi){
+                const float center=gap_start+0.5f*largest_gap;
+                boundary.push_back({node,std::atan2(std::sin(center),std::cos(center)),largest_gap});
+            }
+        }
+        std::unordered_set<uint64_t> boundary_ids;
+        for(const auto& item:boundary) boundary_ids.insert(item.node->persistent_id);
+        boundary_meso_ids_=boundary_ids;
+        std::map<int64_t,std::vector<BoundaryViewCandidate>> candidates;
+        const float cluster_radius=std::max(0.0f,boundary_cluster_radius_);
+        for(const auto& seed:boundary){
+            const auto parent=meso_to_macro_.find(seed.node->persistent_id);
+            if(parent==meso_to_macro_.end()) continue;
+            std::vector<const BoundaryDirection*> cluster;
+            Eigen::Vector3f centroid=Eigen::Vector3f::Zero();
+            Eigen::Vector2f outward=Eigen::Vector2f::Zero();
+            for(const auto& item:boundary){
+                const auto item_parent=meso_to_macro_.find(item.node->persistent_id);
+                if(item_parent==meso_to_macro_.end() || item_parent->second!=parent->second ||
+                   (item.node->weight-seed.node->weight).norm()>cluster_radius) continue;
+                cluster.push_back(&item);
+                centroid+=item.node->weight;
+                outward+=Eigen::Vector2f(std::cos(item.outward_yaw),std::sin(item.outward_yaw));
+            }
+            if(cluster.size()<static_cast<std::size_t>(std::max(1,boundary_cluster_min_nodes_)) ||
+               outward.norm()<1e-4f) continue;
+            centroid/=static_cast<float>(cluster.size());
+            outward.normalize();
+            const float yaw=std::atan2(outward.y(),outward.x());
+            for(const auto* node:nodes){
+                const auto node_parent=meso_to_macro_.find(node->persistent_id);
+                if(node_parent==meso_to_macro_.end() || node_parent->second!=parent->second ||
+                   boundary_ids.count(node->persistent_id)) continue;
+                const auto edges=gng_.edges_per_node.find(node->id);
+                if(edges==gng_.edges_per_node.end() || edges->second.empty()) continue;
+                const Eigen::Vector2f toward(centroid.x()-node->weight.x(),centroid.y()-node->weight.y());
+                const float inset=toward.dot(outward);
+                if(inset<std::max(0.0f,boundary_view_min_inset_) ||
+                   inset>std::max(boundary_view_min_inset_,boundary_view_max_inset_)) continue;
+                uint32_t visible=0;
+                for(const auto* target:cluster){
+                    const Eigen::Vector3f delta=target->node->weight-node->weight;
+                    const float horizontal=std::hypot(delta.x(),delta.y());
+                    if(horizontal<1e-4f) continue;
+                    const float difference=std::atan2(std::sin(std::atan2(delta.y(),delta.x())-yaw),
+                                                      std::cos(std::atan2(delta.y(),delta.x())-yaw));
+                    if(std::abs(difference)<=micro_meso_view_half_angle_ &&
+                       std::abs(std::atan2(delta.z(),horizontal))<=boundary_view_vertical_half_angle_)
+                        ++visible;
+                }
+                if(visible<static_cast<uint32_t>(std::max(1,boundary_cluster_min_nodes_))) continue;
+                BoundaryViewCandidate candidate;
+                candidate.macro_id=parent->second;
+                candidate.meso_id=node->persistent_id;
+                candidate.position=node->weight;
+                candidate.yaw=yaw;
+                candidate.visible_boundary_count=visible;
+                candidates[parent->second].push_back(candidate);
+            }
+        }
+        for(auto& entry:candidates){
+            auto& values=entry.second;
+            std::sort(values.begin(),values.end(),[](const BoundaryViewCandidate& a,const BoundaryViewCandidate& b){
+                if(a.visible_boundary_count!=b.visible_boundary_count)
+                    return a.visible_boundary_count>b.visible_boundary_count;
+                if(a.meso_id!=b.meso_id) return a.meso_id<b.meso_id;
+                return a.yaw<b.yaw;
+            });
+        }
+        boundary_view_candidates_.swap(candidates);
+    }
+
+    void boundaryViewTimerCallback(const ros::TimerEvent&){
+        if(gng_capture_mode::kSecondCaptureFlight || !mapping_started_ || odometry_timed_out_) return;
+        updateBoundaryViewCandidates();
+    }
+
+    std::vector<MicroNode> microNodesForSave(int64_t& next_id){
+        constexpr float pi=3.14159265358979323846f;
+        updateBoundaryViewCandidates(); // 保存直前のグラフで最終再評価する。
+        std::vector<MicroNode> result;
+        // 推定候補は保存ごとに置き換える。実撮影由来のmicroは残す。
+        for(const auto& node:micro_nodes_)
+            if(node.tracked_feature_count>0) result.push_back(node);
+        next_id=next_micro_node_id_;
+        for(const auto& entry:boundary_view_candidates_){
+            int added=0;
+            std::vector<BoundaryViewCandidate> chosen;
+            for(const auto& candidate:entry.second){
+                if(added>=std::max(0,boundary_view_max_per_macro_)) break;
+                bool duplicate=false;
+                for(const auto& existing:result){
+                    if(existing.parent_macro_id!=candidate.macro_id) continue;
+                    float existing_yaw=0.0f;
+                    if(!cameraForwardYaw(existing.pose.orientation,existing_yaw)) continue;
+                    const float delta=std::atan2(std::sin(candidate.yaw-existing_yaw),
+                                                 std::cos(candidate.yaw-existing_yaw));
+                    if((candidate.position-existing.pose.position).norm()<boundary_view_duplicate_distance_ &&
+                       std::abs(delta)<boundary_view_duplicate_yaw_){ duplicate=true; break; }
+                }
+                if(duplicate) continue;
+                for(const auto& previous:chosen){
+                    const float delta=std::atan2(std::sin(candidate.yaw-previous.yaw),
+                                                 std::cos(candidate.yaw-previous.yaw));
+                    if((candidate.position-previous.position).norm()<boundary_view_duplicate_distance_ &&
+                       std::abs(delta)<boundary_view_duplicate_yaw_){ duplicate=true; break; }
+                }
+                if(duplicate) continue;
+                MicroNode micro;
+                micro.id=next_id++;
+                micro.parent_macro_id=candidate.macro_id;
+                micro.yaw_bin=static_cast<std::size_t>(std::max(0,std::min(5,
+                    static_cast<int>(std::floor((candidate.yaw+pi)/(pi/3.0f))))));
+                micro.pose.position=candidate.position;
+                // 光学座標の+Zが指定yaw、-Yが鉛直上を向く姿勢。
+                const float c=std::cos(candidate.yaw),s=std::sin(candidate.yaw);
+                Eigen::Matrix3f rotation;
+                rotation.col(0)=Eigen::Vector3f(s,-c,0.0f);
+                rotation.col(1)=Eigen::Vector3f(0.0f,0.0f,-1.0f);
+                rotation.col(2)=Eigen::Vector3f(c,s,0.0f);
+                micro.pose.orientation=Eigen::Quaternionf(rotation).normalized();
+                micro.tracked_feature_count=0; // 推定候補。実撮影の追跡点数ではない。
+                micro.visible_meso_node_count=candidate.visible_boundary_count;
+                result.push_back(micro);
+                chosen.push_back(candidate);
+                ++added;
+            }
+        }
+        return result;
+    }
+
     void saveMapOnShutdown(){
         if(shutdown_map_save_attempted_ || !save_map_ ||
            gng_capture_mode::kSecondCaptureFlight) return;
@@ -933,6 +1115,9 @@ private:
             return false;
         }
         if(!ensureMapStateDirectory()) return false;
+
+        int64_t next_saved_micro_id=next_micro_node_id_;
+        const std::vector<MicroNode> saved_micros=microNodesForSave(next_saved_micro_id);
 
         const std::string temporary=map_state_file_+".tmp";
         std::ofstream output(temporary.c_str(),std::ios::trunc);
@@ -987,8 +1172,8 @@ private:
             output << item.first.first << ' ' << item.first.second << ' '
                 << item.second << "\n";
 
-        output << "MICRO_NODES " << micro_nodes_.size() << "\n";
-        for(const auto& micro : micro_nodes_)
+        output << "MICRO_NODES " << saved_micros.size() << "\n";
+        for(const auto& micro : saved_micros)
             output << micro.id << ' ' << micro.parent_macro_id << ' '
                 << micro.yaw_bin << ' '
                 << micro.pose.position.x() << ' '
@@ -1000,7 +1185,7 @@ private:
                 << micro.pose.orientation.w() << ' '
                 << micro.tracked_feature_count << ' '
                 << micro.visible_meso_node_count << "\n";
-        output << "NEXT_MICRO_ID " << next_micro_node_id_ << "\n";
+        output << "NEXT_MICRO_ID " << next_saved_micro_id << "\n";
         output << "MICRO_EDGES 0\nEND\n";
         output.flush();
         if(!output){
@@ -1017,7 +1202,7 @@ private:
         ROS_INFO_STREAM("saved reusable topological map (" << reason << ") to "
             << map_state_file_ << ": meso=" << active_nodes.size()
             << ", macro=" << macro_nodes_.size()
-            << ", micro=" << micro_nodes_.size()
+            << ", micro=" << saved_micros.size()
             << ", keyframe counts intentionally reset on reload");
         return true;
     }
@@ -1138,6 +1323,8 @@ private:
             if(header=="GNG_MAPPER_MAP_V3" &&
                !(input>>micro.tracked_feature_count
                       >>micro.visible_meso_node_count)) return false;
+            // V2以前には追跡点数欄がない。既存の実撮影ノードとして保持する。
+            if(header!="GNG_MAPPER_MAP_V3") micro.tracked_feature_count=1;
             if(micro.yaw_bin>=6) return false;
             micro.pose.position=Eigen::Vector3f(px,py,pz);
             micro.pose.orientation=Eigen::Quaternionf(qw,qx,qy,qz);
@@ -2708,7 +2895,17 @@ private:
         nodes.color.g = 0.0;
         nodes.color.b = 1.0;
         nodes.color.a = 1.0;
-        for (const auto& node : meso.nodes) nodes.points.push_back(node.pose.position);
+        for (const auto& node : meso.nodes) {
+            nodes.points.push_back(node.pose.position);
+            std_msgs::ColorRGBA color;
+            const bool is_boundary=node.id>=0 &&
+                boundary_meso_ids_.count(static_cast<uint64_t>(node.id))!=0;
+            color.r=is_boundary?0.65f:0.0f;
+            color.g=0.0f;
+            color.b=1.0f;
+            color.a=1.0f;
+            nodes.colors.push_back(color);
+        }
 
         visualization_msgs::Marker edges;
         edges.header = meso.header;

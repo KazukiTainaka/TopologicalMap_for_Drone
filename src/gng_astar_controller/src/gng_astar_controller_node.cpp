@@ -199,8 +199,8 @@ private:
   ros::Time high_tracking_ratio_since_, tracking_ratio_received_at_;
   int64_t tracking_ratio_goal_id_=-1, pending_unreachable_goal_id_=-1;
   double unreachable_tracking_ratio_threshold_=0.90;
-  double unreachable_tracking_duration_=10.0;
-  double tracking_ratio_timeout_=0.5;
+  double unreachable_tracking_duration_=5.0;
+  double tracking_ratio_timeout_=1.0;
   ros::Publisher cmd_vel_pub_;  // 飛行速度指令の配信
   ros::Publisher path_marker_pub_;  // RViz用計画経路の配信
   ros::Publisher reference_path_marker_pub_;  // RViz用gentle_turn基準経路の配信
@@ -338,7 +338,7 @@ private:
   double cmd_vel_update_rate_=5.0;  // 速度指令再計算周波数[Hz]
   double odometry_timeout_ = 5.0;  // odometry途絶判定時間[s]
   double navigation_time_limit_ = 120.0;  // 一目標への航法制限時間[s]
-  double path_planning_timeout_=10.0;  // 経路未生成時の目標再選択要求時間[s]
+  double path_planning_timeout_=5.0;  // 経路未生成時の目標再選択要求時間[s]
   double waiting_backtrack_speed_=0.1;  // 経路待機中に直前経路を戻る速度[m/s]
   double waiting_backtrack_lookback_=0.5;  // 直前経路上の後退目標距離[m]
   double waiting_backtrack_yaw_tolerance_=0.7853981633974483;  // 後退を許可する姿勢誤差45度[rad]
@@ -346,7 +346,7 @@ private:
   double connectivity_recovery_switch_period_=3.0;  // 前進・後退の切替周期（往復6秒）[s]
   double connectivity_recovery_yaw_tolerance_=0.261799387799;  // 安全レイへ並進開始するyaw誤差[rad]
   double kinematic_compare_actual_ratio_=0.25;  // 停滞とみなす実変化/理想変化比
-  int kinematic_compare_required_seconds_=10;  // 復旧旋回までの連続停滞秒数
+  int kinematic_compare_required_seconds_=5.0;  // 復旧旋回までの連続停滞秒数
   double kinematic_compare_min_translation_=0.02;  // 比較対象とする最低理想並進距離[m]
   double kinematic_compare_min_yaw_change_=0.02;  // 比較対象とする最低理想yaw変化量[rad]
   double intermittent_rotation_on_duration_=2.0;  // その場旋回する時間[s]
@@ -2008,6 +2008,19 @@ private:
       list << std::get<0>(item.first) << ' ' << std::get<1>(item.first)
            << ' ' << std::get<2>(item.first) << ' ' << item.second << '\n';
     angles.data=list.str(); capture_turn_angles_pub_.publish(angles);
+    const std::string angle_directory="/home/kazuki/kalibr_ws/gng_log";
+    const std::string angle_path=angle_directory+"/capture_turn_angles.txt";
+    if(::mkdir(angle_directory.c_str(),0755)!=0 && errno!=EEXIST){
+      ROS_ERROR_STREAM("2nd_capture_flight: cannot create turn-angle directory: " << angle_directory);
+      return false;
+    }
+    std::ofstream angle_file(angle_path.c_str(),std::ios::out|std::ios::trunc);
+    if(!angle_file || !(angle_file << angles.data) || !(angle_file.flush())){
+      ROS_ERROR_STREAM("2nd_capture_flight: cannot save turn angles: " << angle_path);
+      return false;
+    }
+    ROS_INFO_STREAM("2nd_capture_flight: saved " << capture_planner_.turn_angles.size()
+        << " turn angles to " << angle_path);
 
     struct View { int64_t micro,meso; double yaw; };
     std::vector<View> remaining;
