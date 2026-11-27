@@ -357,7 +357,7 @@ private:
     // Free-space samples above or below this height in the global frame are
     // discarded before they can be used by either GNG layer.
     float minimum_free_space_world_z_ = 1.0f;  // 自由空間点の最低世界座標高度[m]
-    float max_free_space_world_z_ = 3.0f;  // 自由空間点の最高世界座標高度[m]
+    float max_free_space_world_z_ = 2.0f;  // 自由空間点の最高世界座標高度[m]
     double keyframe_tracking_ratio_threshold_ = 0.90;  // キーフレーム化する追跡率閾値
     float keyframe_max_tracking_error_ = 15.0f;  // Optical Flow最大許容誤差[pixel]
     int keyframe_max_features_ = 400;  // 画像から検出する特徴点数上限

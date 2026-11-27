@@ -297,8 +297,8 @@ private:
   NavigationState navigation_state_ = NavigationState::WAITING_FOR_PLAN;  // 現在の航法状態
   ros::Time state_started_at_;  // 現在状態へ遷移した時刻
   // Direct source-code settings (not ROS parameters).
-  double max_linear_speed_ = 0.2;  // 並進速度上限[m/s]
-  double max_yaw_rate_ = 0.2;  // yaw角速度上限[rad/s]
+  double max_linear_speed_ = 0.4;  // 並進速度上限[m/s]
+  double max_yaw_rate_ = 0.3;  // yaw角速度上限[rad/s]
   double max_lateral_speed_ = 0.01;  // 機体横方向速度上限[m/s]
   double yaw_command_deadband_ = 0.05;  // yaw指令の不感帯[rad]
   double vel_pcontrol_linear_gain_ = 0.5;  // 位置誤差に対するPゲイン[1/s]
