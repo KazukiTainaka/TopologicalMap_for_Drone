@@ -390,7 +390,7 @@ private:
     double graph_node_count_log_rate_ = 1.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
     double graph_publish_rate_ = 30.0;  // 階層グラフ配信周波数[Hz]
     double marker_publish_rate_ = 2.0;  // RViz Marker配信周波数[Hz]
-    double mapping_start_delay_ = 15.0;  // Open-VINSの最初の出力受信からマップ構築開始までの待機時間[s]
+    double mapping_start_delay_ = 30.0;  // Open-VINSの最初の出力受信からマップ構築開始までの待機時間[s]
     bool open_vins_received_ = false;  // Open-VINS出力を受信したか
     ros::Time first_open_vins_received_at_;  // 最初のOpen-VINS出力を受信したROS時刻
     bool mapping_started_ = false;  // 待機を終えてマップ構築を開始したか
