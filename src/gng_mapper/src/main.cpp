@@ -320,11 +320,11 @@ private:
     // Direct source-code settings (not ROS parameters).
     int minimum_ray_feature_track_frames_ = 30;  // レイ生成に使う最低連続追跡フレーム数
     float maximum_ray_feature_position_jump_ = 0.5f;  // レイ用特徴点の最大位置変化[m]
-    float minimum_feature_depth_ = 0.10f;  // 使用特徴点の最小奥行き[m]
+    float minimum_feature_depth_ = 0.30f;  // 使用特徴点の最小奥行き[m]
     float maximum_feature_depth_ = 15.0f;  // 使用特徴点の最大奥行き[m]
     float free_space_feature_endpoint_clearance_ = 0.8f;  // 特徴点手前の非サンプリング距離[m]
     std::mt19937 free_space_random_generator_{std::random_device{}()};  // レイ・位置の乱数生成器
-    float free_space_obstacle_clearance_ = 0.5f;  // 自由空間点の最小障害物距離[m]
+    float free_space_obstacle_clearance_ = 0.7f;  // 自由空間点の最小障害物距離[m]
     float micro_max_nearest_meso_distance_ = 0.5f;  // micro候補と最近傍mesoの最大距離[m]
     uint32_t minimum_micro_tracked_features_ = 30;  // micro記録に必要な追跡特徴点数
     double micro_tracked_feature_max_age_ = 0.5;  // 画像と特徴点数の最大時刻差[s]
@@ -349,9 +349,9 @@ private:
     int meso_training_iterations_per_frame_ = 150;  // 1特徴点メッセージ当たりのメソ層学習回数
     float meso_winner_learning_rate_ = 0.005f;  // メソ層第一勝者の学習率
     float meso_neighbour_learning_rate_ = 0.0005f;  // メソ層隣接ノードの学習率
-    float meso_min_node_distance_ = 0.40f;  // 標準追加時のメソ層最小間隔[m]
-    float meso_node_merge_distance_ = 0.35f;  // メソ層ノード統合距離[m]
-    float meso_distant_sample_insert_distance_ = 0.60f;  // 遠隔サンプル即時追加距離[m]
+    float meso_min_node_distance_ = 0.50f;  // 標準追加時のメソ層最小間隔[m]
+    float meso_node_merge_distance_ = 0.40f;  // メソ層ノード統合距離[m]
+    float meso_distant_sample_insert_distance_ = 0.70f;  // 遠隔サンプル即時追加距離[m]
     float new_edge_obstacle_clearance_ = 0.5f;  // エッジ障害物判定距離[m]
     float meso_edge_recheck_position_change_ = 0.02f;  // エッジ再検査を行う端点移動量[m]
     int meso_edge_obstacle_detection_limit_ = 1;  // メソ層エッジ削除までの障害物検出回数
@@ -373,7 +373,7 @@ private:
     bool open_vins_received_ = false;  // Open-VINS出力を受信したか
     ros::Time first_open_vins_received_at_;  // 最初のOpen-VINS出力を受信したROS時刻
     bool mapping_started_ = false;  // 待機を終えてマップ構築を開始したか
-    double initial_goal_selection_delay_ = 10.0;  // 最初の学習によるmeso生成から目標選択までの待機[s]
+    double initial_goal_selection_delay_ = 15.0;  // 最初の学習によるmeso生成から目標選択までの待機[s]
     bool initial_goal_delay_complete_ = false;  // 初回目標の待機期間を終えたか
     bool initial_meso_goal_selected_ = false;  // 起動後に初回目標を確定したか
     float initial_goal_forward_half_angle_ = 0.7853981633974483f;  // 初回目標の前方半角[rad]
