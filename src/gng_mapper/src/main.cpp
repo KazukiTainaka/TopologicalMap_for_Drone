@@ -309,7 +309,7 @@ private:
     std::string map_state_file_ =
         "/home/kazuki/kalibr_ws/graph_archive/gng_topological_map_state.txt";  // 地図保存先
         // "/home/dev/Indoor_drone_slam/ubuntu/slam/third_party/tainaka_gng/gng_mapper/gng_topological_map_state.txt";  // 渡邉先生の環境でのパス
-    bool save_map_ = false;  // 保存地図の読込・終了時保存・探索完了時保存モード
+    bool save_map_ = true;  // 保存地図の読込・終了時保存・探索完了時保存モード
     bool log_decision_ = true;  // 意思決定をgng_logへ保存するモード
     std::string decision_log_file_ =
         "/home/kazuki/kalibr_ws/gng_log/gng_mapper_decisions.txt";  // 意思決定ログ保存先
@@ -373,7 +373,7 @@ private:
     bool open_vins_received_ = false;  // Open-VINS出力を受信したか
     ros::Time first_open_vins_received_at_;  // 最初のOpen-VINS出力を受信したROS時刻
     bool mapping_started_ = false;  // 待機を終えてマップ構築を開始したか
-    double initial_goal_selection_delay_ = 20.0;  // 最初の学習によるmeso生成から目標選択までの待機[s]
+    double initial_goal_selection_delay_ = 10.0;  // 最初の学習によるmeso生成から目標選択までの待機[s]
     bool initial_goal_delay_complete_ = false;  // 初回目標の待機期間を終えたか
     bool initial_meso_goal_selected_ = false;  // 起動後に初回目標を確定したか
     float initial_goal_forward_half_angle_ = 0.7853981633974483f;  // 初回目標の前方半角[rad]

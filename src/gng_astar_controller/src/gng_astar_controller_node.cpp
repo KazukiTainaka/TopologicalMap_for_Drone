@@ -325,7 +325,7 @@ private:
   double filtered_linear_x_=0.0;  // 前回の平滑化済み前進指令
   bool filtered_linear_x_initialized_=false;  // 前進フィルタ初期化済みか
   double meso_min_forward_heading_scale_=0.15;  // 大yaw誤差時の最低前進倍率
-  double yaw_command_deadband_ = 0.1;  // yaw指令の不感帯[rad]
+  double yaw_command_deadband_ = 0.05;  // yaw指令の不感帯[rad]
   std::string velocity_control_mode_ = controller_mode_config::kVelocityControlMode;  // 速度制御モード
   double vel_pcontrol_linear_gain_ = 0.5;  // 位置誤差に対するPゲイン[1/s]
   double vel_pcontrol_angular_gain_ = 0.5;  // yaw誤差に対するPゲイン[1/s]
@@ -356,7 +356,7 @@ private:
   double waypoint_tolerance_sub_ = 0.4;  // local_stepサブゴールの位置到達許容値[m]
   double goal_position_tolerance_ = 0.5;  // 最終目標の位置到達許容値[m]
   double final_position_correction_max_speed_=0.05;  // 最終姿勢中の前後・左右速度上限[m/s]
-  double vertical_error_deadband_ = 0.1;  // 高度誤差不感帯[m]
+  double vertical_error_deadband_ = 0.2;  // 高度誤差不感帯[m]
   double goal_yaw_tolerance_ = 0.3;  // マイクロ層撮影姿勢のyaw到達許容値[rad]
   double replan_rate_=5.0;  // 経路計画状態の監視周波数[Hz]
   double cmd_vel_publish_rate_=20.0;  // 速度指令の配信周波数[Hz]
