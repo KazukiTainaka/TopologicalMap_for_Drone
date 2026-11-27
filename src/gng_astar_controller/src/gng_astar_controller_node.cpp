@@ -44,7 +44,6 @@
 // modes.
 namespace controller_mode_config {
 constexpr const char kMesoPathPlanningMode[] = "local_step";  // メソ層経路計画方式（astar / gentle_turn / local_step）
-constexpr const char kVelocityControlMode[] = "rotate_and_go";  // 速度制御方式（PID_tracker / rotate_and_go）
 constexpr bool kAltitudeSway = false;  // 高度揺動を有効化するか
 constexpr bool kUpAndDownForSim = true;  // シミュレーション初期化時のみ上下運動する
 constexpr double kSimVerticalSwitchPeriod = 3.0;  // 上昇・下降の切替時間[s]
@@ -78,17 +77,9 @@ public:
                       "'gentle_turn', or 'local_step'; using 'astar'");
       meso_path_planning_mode_="astar";
     }
-    if(velocity_control_mode_!="PID_tracker" &&
-       velocity_control_mode_!="rotate_and_go"){
-      ROS_WARN_STREAM("velocity_control_mode must be 'PID_tracker' or "
-                      "'rotate_and_go'; using 'rotate_and_go'");
-      velocity_control_mode_="rotate_and_go";
-    }
-    if(controller_mode_config::kSecondCaptureFlight)
-      velocity_control_mode_="rotate_and_go";
     node_started_at_=ros::Time::now();
     logDecision(std::string("startup: path_mode=")+meso_path_planning_mode_+
-        ", velocity_mode="+velocity_control_mode_+
+        ", velocity_mode=rotate_and_go"+
         ", altitude_sway="+(controller_mode_config::kAltitudeSway?"true":"false")+
         ", kinematic_model_compare="+
         (controller_mode_config::kKinematicModelCompare?"true":"false")+
@@ -276,7 +267,6 @@ private:
     bool valid=false;  // 直前誤差を保持しているか
   };
   ApproachProgress rotate_waypoint_progress_;  // rotate_and_goのウェイポイント接近状態
-  ApproachProgress pid_waypoint_progress_;  // PIDの中間ウェイポイント接近状態
   ApproachProgress final_goal_progress_;  // 最終・局所目標への接近状態
   std::vector<gng_mapper::GraphNode> path_;  // 採用したグラフノード列
   std::vector<geometry_msgs::Pose> smoothed_path_;  // 補間・平滑化後の追従経路
@@ -287,7 +277,6 @@ private:
   bool local_step_final_subgoal_ = false;  // local_stepの現在区間が最終目標へ到達するか
   bool local_step_direct_final_path_active_ = false;  // 最終目標までのA*経路を固定追従中か
   bool local_step_search_rotation_ = false;  // local_step候補探索のため目標方向へ旋回中か
-  bool intermediate_goal_yaw_completed_ = false;  // 最終位置で画角内ノード最少方向を経由済みか
   int64_t local_step_planning_start_id_ = -1;  // 現在のlocal_step経路を計画した最近傍メソ層ノードID
   std::unordered_set<int64_t> selected_local_subgoal_ids_;  // 現最終目標で選択済みの局所サブゴールID
   int64_t active_local_subgoal_id_ = -1;  // 到達時に履歴へ追加するサブゴール
@@ -311,22 +300,7 @@ private:
   double max_linear_speed_ = 0.2;  // 並進速度上限[m/s]
   double max_yaw_rate_ = 0.2;  // yaw角速度上限[rad/s]
   double max_lateral_speed_ = 0.01;  // 機体横方向速度上限[m/s]
-  double linear_pid_kp_=0.5;  // 前進PIDのPゲイン
-  double linear_pid_ki_=0.0;  // 前進PIDのIゲイン
-  double linear_pid_kd_=0.2;  // 前進PIDのDゲイン
-  double vertical_pid_kp_=0.5;  // 高度PIDのPゲイン
-  double vertical_pid_ki_=0.0;  // 高度PIDのIゲイン
-  double vertical_pid_kd_=0.2;  // 高度PIDのDゲイン
-  double yaw_pid_kp_=0.5;  // yaw PIDのPゲイン
-  double yaw_pid_ki_=0.0;  // yaw PIDのIゲイン
-  double yaw_pid_kd_=0.0;  // yaw PIDのDゲイン
-  double pid_integral_limit_=1.0;  // PID積分項の絶対値上限
-  double linear_command_filter_alpha_=0.25;  // 前進指令一次遅れ係数
-  double filtered_linear_x_=0.0;  // 前回の平滑化済み前進指令
-  bool filtered_linear_x_initialized_=false;  // 前進フィルタ初期化済みか
-  double meso_min_forward_heading_scale_=0.15;  // 大yaw誤差時の最低前進倍率
   double yaw_command_deadband_ = 0.05;  // yaw指令の不感帯[rad]
-  std::string velocity_control_mode_ = controller_mode_config::kVelocityControlMode;  // 速度制御モード
   double vel_pcontrol_linear_gain_ = 0.5;  // 位置誤差に対するPゲイン[1/s]
   double vel_pcontrol_angular_gain_ = 0.5;  // yaw誤差に対するPゲイン[1/s]
   double vel_pcontrol_min_linear_ = 0.05;  // 移動指令の最小速度[m/s]
@@ -336,12 +310,14 @@ private:
   double rotate_and_go_yaw_stop_error_ = 0.3490658503988659;  // 旋回停止・最終yaw許容20度[rad]
   double rotate_and_go_blend_start_yaw_ = 0.523598775598;  // BLEND開始境界30度[rad]
   double rotate_and_go_rotate_return_yaw_ = 0.523598775598;  // ROTATE復帰境界30度[rad]
+  double rotation_to_translation_time_constant_ = 3.0;  // 旋回から並進開始時の一次遅れ時定数[s]
+  bool rotation_to_translation_filter_active_ = false;  // 遷移時の並進速度を平滑化中か
+  double rotation_to_translation_x_ = 0.0;  // 遷移中の前進速度[m/s]
+  double rotation_to_translation_z_ = 0.0;  // 遷移中の上下速度[m/s]
+  ros::Time rotation_to_translation_last_update_;  // 遷移フィルタの最終更新時刻
   double path_interpolation_resolution_ = 0.10;  // 経路補間間隔[m]
   int path_smoothing_iterations_ = 2;  // 経路平滑化反復回数
   double path_smoothing_weight_ = 0.25;  // 経路平滑化重み
-  double path_tracking_lookahead_distance_ = 0.5;  // PID追従先読み距離[m]
-  double path_lateral_error_tolerance_ = 0.3;  // 許容経路横偏差[m]
-  double path_lateral_error_log_period_ = 0.2;  // 横偏差ログ周期[s]
   std::string meso_path_planning_mode_ = controller_mode_config::kMesoPathPlanningMode;  // メソ層経路計画モード
   double gentle_turn_radius_ = 0.6;  // gentle_turn基準円弧の最小半径[m]
   double gentle_turn_min_goal_distance_ = 2.0;  // gentle_turn適用開始距離[m]
@@ -357,7 +333,6 @@ private:
   double goal_position_tolerance_ = 0.7;  // 最終目標の位置到達許容値[m]
   double final_position_correction_max_speed_=0.05;  // 最終姿勢中の前後・左右速度上限[m/s]
   double vertical_error_deadband_ = 0.2;  // 高度誤差不感帯[m]
-  double goal_yaw_tolerance_ = 0.52;  // 撮影姿勢のyaw到達許容値[rad]
   double replan_rate_=5.0;  // 経路計画状態の監視周波数[Hz]
   double cmd_vel_publish_rate_=20.0;  // 速度指令の配信周波数[Hz]
   double cmd_vel_update_rate_=5.0;  // 速度指令再計算周波数[Hz]
@@ -379,15 +354,6 @@ private:
   double cmd_vel_log_period_ = 0.2;  // 速度指令ログ間隔[s]
   ros::Time node_started_at_;  // Controller起動時刻
   ros::Time mission_started_at_;  // 現在の最終目標の受信時刻
-  struct PIDState {
-    double integral=0.0;  // PID積分値
-    double previous_error=0.0;  // PID前回偏差
-    bool initialized=false;  // PID前回値が有効か
-  };
-  PIDState linear_pid_;  // 前進PID状態
-  PIDState vertical_pid_;  // 高度PID状態
-  PIDState yaw_pid_;  // yaw PID状態
-  ros::Time last_control_time_;  // 最終速度再計算時刻
   geometry_msgs::Twist latest_command_;  // 20Hz再配信する最新速度指令
 
   // distance3D：
@@ -396,82 +362,6 @@ private:
     return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z));
   }
 
-  struct PathTrackingResult {
-    geometry_msgs::Pose lookahead_pose;  // 経路上の先読み姿勢
-    double signed_lateral_error = 0.0;  // 符号付き横偏差[m]
-    double lateral_error = 0.0;  // 横偏差絶対値[m]
-    std::size_t next_waypoint = 0;  // 次の経路点番号
-  };
-
-  // pathTrackingResult：
-  // 現在位置から追従中以降の経路線分へXY平面で投影し、横偏差と符号を計算する。投影点から経路に沿って先読みした姿勢を返し、経路不足・有効線分なしならfalseを返す。
-  bool pathTrackingResult(const geometry_msgs::Point& current,
-                          PathTrackingResult& result) const {
-    if(smoothed_path_.size()<2) return false;
-    const std::size_t first_segment=waypoint_>0?waypoint_-1:0;
-    if(first_segment+1>=smoothed_path_.size()) return false;
-
-    double best_squared=std::numeric_limits<double>::infinity();
-    std::size_t best_segment=first_segment;
-    geometry_msgs::Point closest;
-    for(std::size_t i=first_segment;i+1<smoothed_path_.size();++i){
-      const auto& a=smoothed_path_[i].position;
-      const auto& b=smoothed_path_[i+1].position;
-      const double dx=b.x-a.x;
-      const double dy=b.y-a.y;
-      const double length_squared=dx*dx+dy*dy;
-      if(length_squared<1.0e-12) continue;
-      const double t=std::max(0.0,std::min(1.0,
-          ((current.x-a.x)*dx+(current.y-a.y)*dy)/length_squared));
-      geometry_msgs::Point projected;
-      projected.x=a.x+t*dx;
-      projected.y=a.y+t*dy;
-      projected.z=a.z+t*(b.z-a.z);
-      const double ex=current.x-projected.x;
-      const double ey=current.y-projected.y;
-      const double squared=ex*ex+ey*ey;
-      if(squared<best_squared){
-        best_squared=squared;
-        best_segment=i;
-        closest=projected;
-      }
-    }
-    if(!std::isfinite(best_squared)) return false;
-
-    const auto& segment_start=smoothed_path_[best_segment].position;
-    const auto& segment_end=smoothed_path_[best_segment+1].position;
-    const double segment_dx=segment_end.x-segment_start.x;
-    const double segment_dy=segment_end.y-segment_start.y;
-    const double segment_length=std::hypot(segment_dx,segment_dy);
-    result.lateral_error=std::sqrt(best_squared);
-    result.signed_lateral_error=segment_length>1.0e-9
-        ?(segment_dx*(current.y-closest.y)-
-          segment_dy*(current.x-closest.x))/segment_length:0.0;
-    result.next_waypoint=best_segment+1;
-
-    double remaining=std::max(0.0,path_tracking_lookahead_distance_);
-    geometry_msgs::Point from=closest;
-    for(std::size_t i=best_segment;i+1<smoothed_path_.size();++i){
-      const auto& to=smoothed_path_[i+1].position;
-      const double length=distance3D(from,to);
-      if(length>=remaining && length>1.0e-9){
-        const double t=remaining/length;
-        result.lookahead_pose.position.x=from.x+t*(to.x-from.x);
-        result.lookahead_pose.position.y=from.y+t*(to.y-from.y);
-        result.lookahead_pose.position.z=from.z+t*(to.z-from.z);
-        const double dx=to.x-from.x;
-        const double dy=to.y-from.y;
-        result.lookahead_pose.orientation=std::hypot(dx,dy)>1.0e-9
-            ?quaternionFromYaw(std::atan2(dy,dx))
-            :smoothed_path_[i+1].orientation;
-        return true;
-      }
-      remaining-=length;
-      from=to;
-    }
-    result.lookahead_pose=smoothed_path_.back();
-    return true;
-  }
   // yawOf：
   // 姿勢メッセージから通常のyaw角を取り出す。光軸方向を使うcameraForwardYawとは意味が異なる。
   static double yawOf(const geometry_msgs::Quaternion& q) { return tf2::getYaw(q); }
@@ -506,9 +396,6 @@ private:
     if(std::abs(error)>=std::max(0.0,force_left_yaw_threshold_)) return speed;
     return std::copysign(speed,error);
   }
-  // yawDifference：
-  // 二つのyaw差を正規化し絶対値を返す。旋回方向を含まない最短角距離である。
-  static double yawDifference(double a,double b){ return std::abs(normalizeAngle(a-b)); }
   // cameraForwardYaw：
   // カメラ光学座標の+Z軸を世界座標へ回転し、そのXY成分のatan2で視線方向yawを返す。入力はMapper配信のカメラ姿勢である。
   static double cameraForwardYaw(const geometry_msgs::Quaternion& q){
@@ -607,16 +494,11 @@ private:
     if(!have_goal_ || synchronized_goal.meso_node_id!=goal_.meso_node_id)
       mission_started_at_=received_at;
     const bool changed=!have_goal_ ||
-        synchronized_goal.meso_node_id!=goal_.meso_node_id ||
-        synchronized_goal.has_intermediate_yaw!=goal_.has_intermediate_yaw ||
-        (synchronized_goal.has_intermediate_yaw &&
-         std::abs(normalizeAngle(synchronized_goal.intermediate_yaw-
-             goal_.intermediate_yaw))>1.0e-6);
+        synchronized_goal.meso_node_id!=goal_.meso_node_id;
     if(changed){
       high_tracking_ratio_since_=ros::Time(); tracking_ratio_goal_id_=-1;
       kinematic_underperformance_count_=0;
       path_planning_wait_started_at_=ros::Time();
-      intermediate_goal_yaw_completed_=false;
       unavailable_goal_notification_id_=-1;
       logDecision("goal updated: meso_id="+
           std::to_string(synchronized_goal.meso_node_id));
@@ -899,42 +781,6 @@ private:
     return true;
   }
 
-  // resetPid：
-  // 前進・高度・yaw PIDの積分・前回誤差等の内部状態を初期化する。目標や制御段階が変わる際の古い誤差の持越しを防ぐ。
-  void resetPid(){
-    linear_pid_=PIDState();
-    vertical_pid_=PIDState();
-    yaw_pid_=PIDState();
-    last_control_time_=ros::Time();
-  }
-
-  // filterLinearCommand：
-  // 要求前進速度に一次遅れを適用し、内部の前回指令を更新して返す。初回は前回値を初期化してから処理する。
-  double filterLinearCommand(double requested){
-    const double alpha=std::max(0.0,std::min(1.0,
-        linear_command_filter_alpha_));
-    if(!filtered_linear_x_initialized_){
-      filtered_linear_x_=requested;
-      filtered_linear_x_initialized_=true;
-    }else{
-      filtered_linear_x_=alpha*requested+(1.0-alpha)*filtered_linear_x_;
-    }
-    return filtered_linear_x_;
-  }
-
-  // pidCommand：
-  // 誤差・PID状態・ゲイン・時間差からP、制限付きI、D成分を計算する。呼出元から渡された状態の積分値と前回誤差を更新する。
-  double pidCommand(double error,PIDState& state,double kp,double ki,double kd,
-                    double dt){
-    const double derivative=state.initialized
-        ?(error-state.previous_error)/std::max(dt,0.001):0.0;
-    state.integral=std::max(-std::max(pid_integral_limit_,0.0),
-        std::min(std::max(pid_integral_limit_,0.0),state.integral+error*dt));
-    state.previous_error=error;
-    state.initialized=true;
-    return kp*error+ki*state.integral+kd*derivative;
-  }
-
   // accumulateKinematicIdeal：
   // 最後に出力した速度と経過時間から理想並進量および理想yaw変化量を積算する。実姿勢との差を比較するためのモデルである。
   void accumulateKinematicIdeal(const ros::Time& now){
@@ -1114,7 +960,6 @@ private:
              (now-zero_command_started_at_).toSec()>=
                  controller_mode_config::kGoHomeStoppedDurationSec){
       go_home_active_=true;
-      intermediate_goal_yaw_completed_=true;
       zero_command_started_at_=ros::Time();
       stopAndClearPath("go_home_when_stopped activation");
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
@@ -1147,10 +992,6 @@ private:
     if(requested_nonzero) last_zero_decision_reason_.clear();
     latest_command_=applyIntermittentInPlaceRotation(
         command,ros::Time::now());
-    if(immediate && std::abs(command.linear.x)<1e-9){
-      filtered_linear_x_=0.0;
-      filtered_linear_x_initialized_=false;
-    }
     if(immediate) publishActualCommand(latest_command_);
   }
 
@@ -1208,7 +1049,6 @@ private:
     marker.color.a=1.0;
     if(!remove){
       marker.points.push_back(camera_pose_.pose.position);
-      if(velocity_control_mode_=="rotate_and_go"){
         for(const auto& node:path_) marker.points.push_back(node.pose.position);
         if(controller_mode_config::kSecondCaptureFlight){
           for(std::size_t i=capture_leg_index_+1;i<capture_legs_.size();++i){
@@ -1219,9 +1059,7 @@ private:
             if(capture_legs_[i].home) marker.points.push_back(geometry_msgs::Point());
           }
         }
-      }else{
-        for(const auto& pose:smoothed_path_) marker.points.push_back(pose.position);
-      }
+
     }
     path_marker_pub_.publish(marker);
   }
@@ -1271,8 +1109,9 @@ private:
   }
 
   // stopAndClearPath：
-  // 停止理由を記録し、現在経路を退避して経路・追従状態・PIDを初期化する。空の経路IDとMarker削除を送り、ゼロ速度を即時配信する。
+  // 停止理由を記録し、現在経路を退避して経路・追従状態を初期化する。空の経路IDとMarker削除を送り、ゼロ速度を即時配信する。
   void stopAndClearPath(const std::string& reason="unspecified"){
+    rotation_to_translation_filter_active_=false;
     recordZeroDecision(reason);
     preserveCurrentPathAsPrevious();
     path_.clear();
@@ -1287,7 +1126,7 @@ private:
     local_step_search_rotation_=false;
     local_step_planning_start_id_=-1;
     active_local_subgoal_id_=-1;
-    resetPid();
+
     publishMesoPathIds();
     publishPathMarker(true);
     publishReferencePathMarker(true);
@@ -1641,7 +1480,7 @@ private:
     rotate_and_go_target_index_=0;
     rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
     rotate_and_go_travel_yaw_=current_yaw;
-    resetPid();
+
     path_planning_wait_started_at_=ros::Time();
     navigation_state_=NavigationState::FOLLOWING;
     state_started_at_=ros::Time::now();
@@ -1741,9 +1580,8 @@ private:
     final_position_reached_once_=false;
     rotate_and_go_travel_yaw_=current_yaw;
     rotate_waypoint_progress_=ApproachProgress();
-    pid_waypoint_progress_=ApproachProgress();
     final_goal_progress_=ApproachProgress();
-    resetPid();
+
   }
 
   // 現在カメラ位置から経路ノードまでを補間し、指定時は最初の線分に三次元投影した合流点を通す。必要回数だけ平滑化し、各区間方向と終点姿勢を経路姿勢に設定する。
@@ -1863,7 +1701,7 @@ private:
       smoothed_path_.clear();
       reference_path_.clear();
       waypoint_=0;
-      resetPid();
+
       publishMesoPathIds();
       publishPathMarker(true);
       publishReferencePathMarker(true);
@@ -1928,7 +1766,7 @@ private:
       // the vehicle back to its position. Start tracking toward the next node.
       buildSmoothedPath(false,false,0,true);
       waypoint_=smoothed_path_.size()>1?1:0;
-      resetPid();
+
       local_step_search_rotation_=false;
       local_step_final_subgoal_=true;
       local_step_direct_final_path_active_=true;
@@ -2029,7 +1867,7 @@ private:
     // along its outgoing edge toward the selected subgoal.
     buildSmoothedPath(false,false,0,true);
     waypoint_=smoothed_path_.size()>1?1:0;
-    resetPid();
+
     travelling_to_meso_goal_=true;
     path_planning_wait_started_at_=ros::Time();
     navigation_state_=NavigationState::FOLLOWING;
@@ -2138,7 +1976,7 @@ private:
       rotate_and_go_target_index_=0;
       rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
       rotate_and_go_travel_yaw_=current_yaw;
-      resetPid();
+
       travelling_to_meso_goal_=true;
       path_planning_wait_started_at_=ros::Time();
       navigation_state_=NavigationState::FOLLOWING;
@@ -2285,7 +2123,6 @@ private:
     buildSmoothedPath(false,false,0,true);
     waypoint_=smoothed_path_.size()>1?1:0;
     goal_.pose=path_.back().pose;
-    goal_.has_intermediate_yaw=false;
     have_goal_=true; travelling_to_meso_goal_=true;
     local_step_final_subgoal_=true;
     navigation_state_=NavigationState::FOLLOWING;
@@ -2442,7 +2279,7 @@ private:
       path_.clear(); smoothed_path_.clear(); reference_path_.clear();
       waypoint_=0; rotate_and_go_target_index_=0;
       rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
-      resetPid(); publishMesoPathIds(); publishPathMarker(true);
+      publishMesoPathIds(); publishPathMarker(true);
       navigation_state_=NavigationState::WAITING_FOR_PLAN;
       return;
     }
@@ -2500,7 +2337,7 @@ private:
     local_step_direct_final_path_active_=false;
     local_step_search_rotation_=false;
     local_step_planning_start_id_=-1;
-    resetPid();
+
     publishMesoPathIds();
     publishPathMarker(true);
     publishReferencePathMarker(true);
@@ -2550,8 +2387,6 @@ private:
       command.linear.x=0.0;
       command.linear.y=0.0;
       command.linear.z=0.0;
-      filtered_linear_x_=0.0;
-      filtered_linear_x_initialized_=false;
       return yaw_error;
     };
 
@@ -2562,7 +2397,7 @@ private:
       rotate_and_go_phase_=final_target
         ?finalYawPhase()
           :RotateAndGoPhase::ROTATE_TO_NEXT;
-      resetPid();
+
     }
 
     if(rotate_and_go_phase_==RotateAndGoPhase::ROTATE_TO_TARGET){
@@ -2575,7 +2410,11 @@ private:
          std::max(0.0,rotate_and_go_blend_start_yaw_)){
         rotate_and_go_travel_yaw_=desired_yaw;
         rotate_and_go_phase_=RotateAndGoPhase::GO_TO_TARGET;
-        resetPid();
+        rotation_to_translation_filter_active_=(meso_path_planning_mode_=="local_step");
+        rotation_to_translation_x_=0.0;
+        rotation_to_translation_z_=0.0;
+        rotation_to_translation_last_update_=now;
+
       }
       publishCommand(command);
       return;
@@ -2586,7 +2425,7 @@ private:
         rotate_and_go_phase_=final_target
             ?finalYawPhase()
             :RotateAndGoPhase::ROTATE_TO_NEXT;
-        resetPid();
+
       }else{
         const double dx=target.position.x-current.x;
         const double dy=target.position.y-current.y;
@@ -2600,7 +2439,8 @@ private:
         if(std::abs(yaw_error)>
                std::max(0.0,rotate_and_go_rotate_return_yaw_)){
           rotate_and_go_phase_=RotateAndGoPhase::ROTATE_TO_TARGET;
-          resetPid();
+          rotation_to_translation_filter_active_=false;
+
           rotationCommand(desired_yaw);
           publishCommand(command);
           return;
@@ -2625,6 +2465,23 @@ private:
           command.linear.x*=scale;
           command.linear.z*=scale;
         }
+        if(rotation_to_translation_filter_active_){
+          const double dt=std::max(0.0,(now-rotation_to_translation_last_update_).toSec());
+          const double tau=std::max(0.0,rotation_to_translation_time_constant_);
+          const double alpha=tau>1.0e-9 ? 1.0-std::exp(-dt/tau) : 1.0;
+          rotation_to_translation_x_+=alpha*(command.linear.x-rotation_to_translation_x_);
+          rotation_to_translation_z_+=alpha*(command.linear.z-rotation_to_translation_z_);
+          if(std::abs(command.linear.x)<1.0e-9) rotation_to_translation_x_=0.0;
+          if(std::abs(command.linear.z)<1.0e-9) rotation_to_translation_z_=0.0;
+          rotation_to_translation_last_update_=now;
+          if(std::abs(command.linear.x-rotation_to_translation_x_)<0.001 &&
+             std::abs(command.linear.z-rotation_to_translation_z_)<0.001){
+            rotation_to_translation_filter_active_=false;
+          }else{
+            command.linear.x=rotation_to_translation_x_;
+            command.linear.z=rotation_to_translation_z_;
+          }
+        }
         publishCommand(command);
         return;
       }
@@ -2640,7 +2497,11 @@ private:
         ++rotate_and_go_target_index_;
         rotate_and_go_travel_yaw_=desired_yaw;
         rotate_and_go_phase_=RotateAndGoPhase::GO_TO_TARGET;
-        resetPid();
+        rotation_to_translation_filter_active_=(meso_path_planning_mode_=="local_step");
+        rotation_to_translation_x_=0.0;
+        rotation_to_translation_z_=0.0;
+        rotation_to_translation_last_update_=now;
+
       }
       publishCommand(command);
       return;
@@ -2857,10 +2718,6 @@ private:
       publishCommand(command,true);
       return;
     }
-    double dt=1.0/std::max(cmd_vel_update_rate_,1.0);
-    if(!last_control_time_.isZero())
-      dt=std::max(0.001,std::min((now-last_control_time_).toSec(),0.20));
-    last_control_time_=now;
     if(meso_path_planning_mode_=="local_step" &&
        !local_step_final_subgoal_ &&
        goal_position_reached){
@@ -2869,95 +2726,7 @@ private:
       publishCommand(command);
       return;
     }
-    if(velocity_control_mode_=="rotate_and_go"){
-      controlRotateAndGo(now,current,current_yaw);
-      return;
-    }
-    while(waypoint_+1<smoothed_path_.size() &&
-          positionReachedAfterConvergence(
-              smoothed_path_[waypoint_].position,
-              distance3D(current,smoothed_path_[waypoint_].position),
-              pid_waypoint_progress_,waypoint_tolerance_)){
-      ++waypoint_;
-      resetPid();
-      last_control_time_=now;
-    }
-    geometry_msgs::Pose target_pose=smoothed_path_[waypoint_];
-    PathTrackingResult tracking;
-    if(pathTrackingResult(current,tracking)){
-      target_pose=tracking.lookahead_pose;
-      waypoint_=std::max(waypoint_,tracking.next_waypoint);
-      const double tolerance=std::max(0.0,path_lateral_error_tolerance_);
-      ROS_DEBUG_STREAM_THROTTLE(
-          std::max(0.0,path_lateral_error_log_period_),
-          "path_tracking lateral_error=" << tracking.lateral_error
-          << " m signed_error=" << tracking.signed_lateral_error
-          << " m tolerance=" << tolerance
-          << " m within_tolerance="
-          << (tracking.lateral_error<=tolerance?"true":"false"));
-    }
-    const bool final_waypoint=waypoint_+1>=smoothed_path_.size();
-    geometry_msgs::Twist command;
-    double yaw_error=0.0;
-    if(!final_waypoint||!goal_position_reached){
-      const double dx=target_pose.position.x-current.x;
-      const double dy=target_pose.position.y-current.y;
-      const double body_x=std::cos(current_yaw)*dx+std::sin(current_yaw)*dy;
-      const double planar_distance=std::hypot(dx,dy);
-      const double desired_yaw=planar_distance>1e-6
-          ?std::atan2(dy,dx):current_yaw;
-      yaw_error=normalizeAngle(desired_yaw-current_yaw);
-      double forward_error=body_x;
-      if(travelling_to_meso_goal_){
-        const double heading_scale=std::max(
-            std::max(0.0,std::min(1.0,meso_min_forward_heading_scale_)),
-            std::cos(yaw_error));
-        forward_error=planar_distance*heading_scale;
-      }
-      command.linear.x=pidCommand(forward_error,linear_pid_,linear_pid_kp_,
-          linear_pid_ki_,linear_pid_kd_,dt);
-      command.linear.y=0.0;
-      const double z_error=target_pose.position.z-current.z;
-      command.linear.z=std::abs(z_error)<std::max(0.0,vertical_error_deadband_)
-          ?0.0:pidCommand(z_error,vertical_pid_,vertical_pid_kp_,
-                          vertical_pid_ki_,vertical_pid_kd_,dt);
-      command.angular.z=pidCommand(yaw_error,yaw_pid_,yaw_pid_kp_,
-          yaw_pid_ki_,yaw_pid_kd_,dt);
-      command.linear.x=std::max(0.0,std::min(max_linear_speed_,command.linear.x));
-      command.linear.x=filterLinearCommand(command.linear.x);
-      const double linear_norm=std::hypot(command.linear.x,command.linear.z);
-      if(linear_norm>max_linear_speed_&&linear_norm>1e-9){
-        const double scale=max_linear_speed_/linear_norm;
-        command.linear.x*=scale;
-        command.linear.z*=scale;
-      }
-    }else{
-      command.linear.x=0.0;
-      filtered_linear_x_=0.0;
-      filtered_linear_x_initialized_=false;
-      const double desired_yaw=goal_.has_intermediate_yaw &&
-          !intermediate_goal_yaw_completed_
-          ?goal_.intermediate_yaw:yawOf(goal_pose.orientation);
-      yaw_error=normalizeAngle(desired_yaw-current_yaw);
-      command.angular.z=pidCommand(yaw_error,yaw_pid_,yaw_pid_kp_,
-          yaw_pid_ki_,yaw_pid_kd_,dt);
-      if(goal_.has_intermediate_yaw &&
-         !intermediate_goal_yaw_completed_ &&
-         std::abs(yaw_error)<=goal_yaw_tolerance_){
-        intermediate_goal_yaw_completed_=true;
-        resetPid();
-      }
-    }
-    command.angular.z=std::abs(yaw_error)<std::max(0.0,yaw_command_deadband_)
-        ?0.0:vel_Pcontrol_angular(yaw_error,0.0);
-    const bool goal_attitude_reached =
-        (!goal_.has_intermediate_yaw || intermediate_goal_yaw_completed_) &&
-        yawDifference(current_yaw,yawOf(goal_pose.orientation))<=
-        goal_yaw_tolerance_;
-    if(goal_position_reached&&goal_attitude_reached){
-      finishMesoGoal(now,command);
-    }
-    publishCommand(command);
+    controlRotateAndGo(now,current,current_yaw);
   }
 };
 

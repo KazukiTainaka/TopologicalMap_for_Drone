@@ -362,8 +362,8 @@ private:
     int meso_fixed_observation_count_ = 100;  // メソ層ノードほぼ固定化観測数
     float meso_stable_learning_scale_ = 0.5f;  // 安定メソ層ノードの学習率倍率
     float meso_fixed_learning_scale_ = 0.05f;  // 十分観測済みメソ層ノードの学習率倍率
-    float macro_node_insertion_distance_ = 8.0f;  // マクロ層ノード追加間隔[m]
-    float macro_far_node_distance_ = 15.0f;  // 中点側にもマクロ層ノードを追加する距離[m]
+    float macro_node_insertion_distance_ = 10.0f;  // マクロ層ノード追加間隔[m]
+    float macro_far_node_distance_ = 18.0f;  // 中点側にもマクロ層ノードを追加する距離[m]
     float macro_node_merge_distance_ = 7.0f;  // マクロ層ノード統合距離（以下）[m]
     uint32_t macro_covered_yaw_min_keyframes_ = 2;  // 撮影済みyaw区画とみなす最低枚数
     double graph_node_count_log_rate_ = 1.0;  // ノード数・追跡率のINFO出力周波数[Hz]（通常は1.0）
@@ -385,8 +385,6 @@ private:
     std::unordered_set<int64_t> previously_selected_meso_goal_ids_;  // 過去に最終目標として選択済みのメソ層ID
     int64_t selected_macro_goal_id_ = -1;  // 現在継続探索中のマクロ層ID
     float selected_meso_goal_yaw_ = 0.0f;  // 現在目標の撮影yaw[rad]
-    float selected_meso_goal_intermediate_yaw_ = 0.0f;  // 位置到達後に経由する未充足方向yaw[rad]
-    bool selected_meso_goal_has_intermediate_yaw_ = false;  // 中間yawを配信するか
     ros::Time selected_meso_goal_since_;  // 現在目標を選択した時刻
     bool publish_empty_goal_once_ = false;  // 到達直後に目標なし状態を先に配信する
     bool force_goal_reselection_ = false;  // Controllerからの最優先目標再検討要求
@@ -423,8 +421,6 @@ private:
         }
         selected_meso_goal_id_=-1;
         selected_meso_goal_yaw_=0.0f;
-        selected_meso_goal_intermediate_yaw_=0.0f;
-        selected_meso_goal_has_intermediate_yaw_=false;
         publish_empty_goal_once_=true;
         logDecision("goal arrival notification received: meso_id="+
             std::to_string(msg->data)+
@@ -451,8 +447,6 @@ private:
         planned_meso_path_ids_=std::move(frozen);
         selected_meso_goal_id_=-1;
         selected_meso_goal_yaw_=0.0f;
-        selected_meso_goal_intermediate_yaw_=0.0f;
-        selected_meso_goal_has_intermediate_yaw_=false;
         publish_empty_goal_once_=true;
         rebuildMesoComponentCache();
         updateMacroLayer();
@@ -1202,8 +1196,6 @@ private:
         selected_meso_goal_id_=-1;
         selected_macro_goal_id_=-1;
         selected_meso_goal_yaw_=0.0f;
-        selected_meso_goal_intermediate_yaw_=0.0f;
-        selected_meso_goal_has_intermediate_yaw_=false;
         planned_meso_path_ids_.clear();
         gng_.setFrozenPersistentNodes({});
         map_loaded_=true;
@@ -2170,8 +2162,6 @@ private:
         struct GoalCandidate {
             const gng_mapper::GraphNode* node=nullptr;
             float yaw=0.0f;
-            float intermediate_yaw=0.0f;
-            bool has_intermediate_yaw=false;
             int64_t macro_id=-1;
         };
         const auto normalize_yaw=[](float yaw){
@@ -2312,51 +2302,6 @@ private:
                     }
                 }
                 if(candidate.node==nullptr) candidate.node=fallback;
-                if(candidate.node!=nullptr){
-                    // Keep the final shooting attitude in the least-observed
-                    // keyframe bin selected above. Separately calculate the
-                    // direction containing the fewest meso nodes; the
-                    // controller uses it as an intermediate yaw after reaching
-                    // the final position and before assuming the shooting yaw.
-                    // Each of the six directions uses its 60-degree sector
-                    // (horizontal +/-30 degrees), with no distance limit.
-                    const float macro_preferred_yaw=candidate.yaw;
-                    std::size_t least_visible_count=
-                        std::numeric_limits<std::size_t>::max();
-                    float least_yaw=macro_preferred_yaw;
-                    float least_tie_error=
-                        std::numeric_limits<float>::infinity();
-                    for(std::size_t yaw_bin=0;yaw_bin<6;++yaw_bin){
-                        const float yaw=-pi+
-                            (static_cast<float>(yaw_bin)+0.5f)*bin_width;
-                        std::size_t visible_count=0;
-                        for(const auto& other : meso.nodes){
-                            if(other.id==candidate.node->id) continue;
-                            const float dx=static_cast<float>(
-                                other.pose.position.x-
-                                candidate.node->pose.position.x);
-                            const float dy=static_cast<float>(
-                                other.pose.position.y-
-                                candidate.node->pose.position.y);
-                            if(std::hypot(dx,dy)<=1.0e-4f) continue;
-                            const float bearing=std::atan2(dy,dx);
-                            if(std::abs(normalize_yaw(bearing-yaw))<=
-                               0.5f*bin_width)
-                                ++visible_count;
-                        }
-                        const float tie_error=std::abs(normalize_yaw(
-                            yaw-macro_preferred_yaw));
-                        if(visible_count<least_visible_count ||
-                           (visible_count==least_visible_count &&
-                            tie_error<least_tie_error)){
-                            least_visible_count=visible_count;
-                            least_yaw=yaw;
-                            least_tie_error=tie_error;
-                        }
-                    }
-                    candidate.intermediate_yaw=least_yaw;
-                    candidate.has_intermediate_yaw=true;
-                }
                 return candidate;
             };
 
@@ -2435,24 +2380,6 @@ private:
             constexpr float pi=3.14159265358979323846f;
             const float bin_width=pi/3.0f;
             result.yaw=-pi+(static_cast<float>(least_bin)+0.5f)*bin_width;
-            std::size_t least_visible=std::numeric_limits<std::size_t>::max();
-            float least_error=std::numeric_limits<float>::infinity();
-            for(std::size_t bin=0;bin<6;++bin){
-                const float yaw=-pi+(static_cast<float>(bin)+0.5f)*bin_width;
-                std::size_t count=0;
-                for(const auto& other:meso.nodes){
-                    if(other.id==result.node->id) continue;
-                    const float dx=other.pose.position.x-result.node->pose.position.x;
-                    const float dy=other.pose.position.y-result.node->pose.position.y;
-                    if(std::hypot(dx,dy)>1e-4f &&
-                       std::abs(normalize_yaw(std::atan2(dy,dx)-yaw))<=0.5f*bin_width) ++count;
-                }
-                const float error=std::abs(normalize_yaw(yaw-result.yaw));
-                if(count<least_visible || (count==least_visible && error<least_error)){
-                    least_visible=count; least_error=error; result.intermediate_yaw=yaw;
-                }
-            }
-            result.has_intermediate_yaw=true;
             return result;
         };
         // Keep the selected target without reevaluating all candidates at the
@@ -2471,8 +2398,6 @@ private:
             selected_meso_goal_id_=-1;
             selected_macro_goal_id_=-1;
             selected_meso_goal_yaw_=0.0f;
-            selected_meso_goal_intermediate_yaw_=0.0f;
-            selected_meso_goal_has_intermediate_yaw_=false;
             selected_meso_goal_since_=now;
         }else if(publish_empty_goal_once_){
           // 到達通知直後は目標なしを配信し、次回以降に再選択する。
@@ -2494,10 +2419,6 @@ private:
               selected_meso_goal_id_=candidate.node->id;
               selected_macro_goal_id_=candidate.macro_id;
               selected_meso_goal_yaw_=candidate.yaw;
-              selected_meso_goal_intermediate_yaw_=
-                  candidate.intermediate_yaw;
-              selected_meso_goal_has_intermediate_yaw_=
-                  candidate.has_intermediate_yaw;
               selected=candidate.node;
               previously_selected_meso_goal_ids_.insert(
                   selected_meso_goal_id_);
@@ -2505,10 +2426,6 @@ private:
                   std::to_string(selected_meso_goal_id_)+", macro_id="+
                   std::to_string(selected_macro_goal_id_)+", target_yaw="+
                   std::to_string(selected_meso_goal_yaw_)+
-                  (selected_meso_goal_has_intermediate_yaw_
-                    ?", intermediate_yaw="+
-                        std::to_string(selected_meso_goal_intermediate_yaw_)
-                    :", intermediate_yaw=none")+
                   "; reason="+(selecting_initial?"initial forward goal":requested?"controller requested reselection":
                     (previous_goal_disappeared?"previous goal disappeared":
                      "initial goal selection")));
@@ -2516,8 +2433,6 @@ private:
               selected_meso_goal_id_=-1;
               selected_macro_goal_id_=-1;
               selected_meso_goal_yaw_=0.0f;
-              selected_meso_goal_intermediate_yaw_=0.0f;
-              selected_meso_goal_has_intermediate_yaw_=false;
               selected=nullptr;
               if(previous_goal_id>=0)
                   logDecision("goal unavailable: no reachable meso candidate "
@@ -2572,8 +2487,9 @@ private:
             goal.pose.orientation.x=0.0; goal.pose.orientation.y=0.0;
             goal.pose.orientation.z=std::sin(0.5f*selected_meso_goal_yaw_);
             goal.pose.orientation.w=std::cos(0.5f*selected_meso_goal_yaw_);
-            goal.has_intermediate_yaw=selected_meso_goal_has_intermediate_yaw_;
-            goal.intermediate_yaw=selected_meso_goal_intermediate_yaw_;
+            // 旧メッセージとの互換性のため、中間yawは未使用として配信する。
+            goal.has_intermediate_yaw=false;
+            goal.intermediate_yaw=0.0;
             exploration_goal_pub_.publish(goal);
             synchronized_state.has_exploration_goal=true;
             synchronized_state.exploration_goal=goal;
