@@ -342,7 +342,7 @@ private:
     uint32_t minimum_micro_tracked_features_ = 30;  // micro記録に必要な追跡特徴点数
     double micro_tracked_feature_max_age_ = 0.5;  // 画像と特徴点数の最大時刻差[s]
     float micro_meso_view_half_angle_ = 0.523598776f;  // meso計数視野の半角[rad]
-    int boundary_view_max_per_macro_ = 3;  // 保存時に追加する各macroの候補数
+    int boundary_view_max_per_macro_ = 9;  // 保存時に追加する各macroの候補数
     float boundary_view_duplicate_distance_ = 1.0f;  // 既存microと追加候補の重複位置許容[m]
     float boundary_view_duplicate_yaw_ = 0.523598776f;  // 既存microと追加候補の重複yaw許容[rad]
     float boundary_view_vertical_half_angle_ = 0.436332313f;  // 候補視野の垂直半画角[rad]
@@ -786,7 +786,6 @@ private:
             const auto parent=meso_to_macro_.find(
                 nearest_meso->persistent_id);
             if(parent==meso_to_macro_.end()) continue;
-            const float nearest_meso_distance=std::sqrt(nearest_squared);
             keyframe_to_macro_[index]=parent->second;
             for(auto& macro : macro_nodes_){
                 if(macro.id!=parent->second) continue;
@@ -802,6 +801,9 @@ private:
                     bin=std::max(0,std::min(5,bin));
                     uint32_t& count=macro.keyframe_yaw_bin_counts[
                         static_cast<std::size_t>(bin)];
+                    // キーフレーム由来のmicro生成は一時停止。撮影区画の集計は継続する。
+#if 0
+                    const float nearest_meso_distance=std::sqrt(nearest_squared);
                     const bool already_registered=std::any_of(
                         micro_nodes_.begin(),micro_nodes_.end(),
                         [&](const MicroNode& existing){
@@ -827,6 +829,7 @@ private:
                                 active_meso);
                         micro_nodes_.push_back(micro);
                     }
+#endif
                     if(count<std::numeric_limits<uint32_t>::max()) ++count;
                 }
                 break;
@@ -1037,9 +1040,7 @@ private:
         constexpr float pi=3.14159265358979323846f;
         updateBoundaryViewCandidates(); // 保存直前のグラフで最終再評価する。
         std::vector<MicroNode> result;
-        // 推定候補は保存ごとに置き換える。実撮影由来のmicroは残す。
-        for(const auto& node:micro_nodes_)
-            if(node.tracked_feature_count>0) result.push_back(node);
+        // 保存地図には境界候補のみを記録する。読込済みの旧microも引き継がない。
         next_id=next_micro_node_id_;
         for(const auto& entry:boundary_view_candidates_){
             int added=0;
